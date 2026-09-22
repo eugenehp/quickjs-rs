@@ -1,0 +1,16 @@
+[package]
+name = "quickrs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line JavaScript engine"
+repository.workspace = true
+
+[[bin]]
+name = "quickrs"
+path = "src/main.rs"
+
+[dependencies]
+quickrs_core = { package = "quickrs-core", version = "0.16.2", path = "../quickrs-core" }
+quickrs_libc = { package = "quickrs-libc", version = "0.16.2", path = "../quickrs-libc" }

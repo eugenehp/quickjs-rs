@@ -1,0 +1,48 @@
+[package]
+name = "quickrs-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[lib]
+name = "quickrs_core"
+path = "src/lib.rs"
+
+[dependencies]
+# Used unconditionally so that `std` and `no_std` builds share one map type.
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
+# Float math for `no_std`, where `f64::floor` and friends are unavailable.
+# Not optional: cargo features are additive, so there is no way to turn a
+# dependency *on* when `std` is off. The unused code is stripped by the linker.
+libm = { version = "0.2", default-features = false }
+
+[features]
+default = ["std", "unicode-normalize", "unicode-properties"]
+
+# Host integration: `Date`, file and process access, the `std`/`os` modules.
+# Without it the engine is `#![no_std]` and needs only `alloc`.
+std = []
+
+# Make `Runtime` movable between threads. Switches the internal pointer from
+# `Rc` to `Arc` and the interior-mutability cells to synchronised equivalents,
+# which costs atomics on every handle clone -- hence opt-in.
+sync = []
+
+# `Future`-based evaluation and job pumping. Executor-agnostic.
+async = []
+
+# `String.prototype.normalize` and the decomposition tables it needs. Those
+# tables are the single largest thing in a compiled image, so a target that
+# will never normalise text can leave them out; without this the method is not
+# installed at all, which `''.normalize` reports by being `undefined`.
+unicode-normalize = []
+
+# `\p{...}` and `\P{...}` in regular expressions, and the general-category
+# tables behind them. Without this a pattern that uses one is a `SyntaxError`,
+# as it is for a property nobody has heard of.
+unicode-properties = []
+
+[dev-dependencies]

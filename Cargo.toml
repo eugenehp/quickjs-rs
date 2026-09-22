@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/quickrs-core",
+    "crates/quickrs-libc",
+    "crates/quickrs",
+    "crates/quickrs-test",
+    "crates/quickrs-capi",
+]
+
+# `quickrs-capi` is left out of the default set: it shares an artifact name with
+# and without its `capi` feature, so building it by accident would overwrite
+# the drop-in library with an empty one. Build it on purpose:
+#     cargo build -p quickrs-capi --features capi --release
+default-members = [
+    "crates/quickrs-core",
+    "crates/quickrs-libc",
+    "crates/quickrs",
+    "crates/quickrs-test",
+]
+
+[workspace.package]
+version = "0.16.2"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "A pure-Rust reimplementation of the QuickJS-ng JavaScript engine"
+repository = "https://github.com/eugenehp/quickjs-rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+inherits = "release"

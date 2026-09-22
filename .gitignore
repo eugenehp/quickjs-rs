@@ -1,0 +1,11 @@
+# Rust build artifacts
+target/
+
+# Editor and OS files
+.vscode/
+.DS_Store
+
+# Local environment files
+.env
+.env.*
+!.env.example

@@ -1,0 +1,16 @@
+[package]
+name = "quickrs-libc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Host integration for quickrs-core: the std and os modules"
+repository.workspace = true
+
+[dependencies]
+quickrs_core = { package = "quickrs-core", version = "0.16.2", path = "../quickrs-core" }
+
+# The host layer talks to the platform directly: descriptors, signals,
+# processes. The engine core stays free of it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -1,0 +1,16 @@
+[package]
+name = "quickrs-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Runs the upstream QuickJS test suite against this engine"
+repository.workspace = true
+
+[[bin]]
+name = "quickrs-test"
+path = "src/main.rs"
+
+[dependencies]
+quickrs_core = { package = "quickrs-core", version = "0.16.2", path = "../quickrs-core" }
+quickrs_libc = { package = "quickrs-libc", version = "0.16.2", path = "../quickrs-libc" }

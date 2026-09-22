@@ -1,0 +1,33 @@
+[package]
+name = "quickrs-capi"
+version.workspace = true
+edition.workspace = true
+# C string literals, which the engine itself does not use. The engine keeps
+# the workspace's lower minimum.
+rust-version = "1.77"
+license.workspace = true
+description = "The QuickJS-ng C ABI, implemented on quickrs-core"
+repository.workspace = true
+
+[lib]
+# Named so the output is `libquickjs.a` / `libquickjs.so` / `quickjs.dll`,
+# which is what a build system expecting upstream will look for.
+name = "quickjs"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+quickrs_core = { package = "quickrs-core", version = "0.16.2", path = "../quickrs-core" }
+quickrs_libc = { package = "quickrs-libc", version = "0.16.2", path = "../quickrs-libc", optional = true }
+
+[features]
+# Off by default: with the flag clear this crate compiles to nothing, so an
+# ordinary `cargo build` of the workspace does not pay for it.
+default = []
+
+# Export the `JS_*` symbols with C linkage, producing a drop-in for upstream's
+# `libquickjs`.
+capi = []
+
+# Also export the `js_std_*` and `js_os_*` helpers from `quickjs-libc.h`.
+libc = ["capi", "dep:quickrs_libc"]
