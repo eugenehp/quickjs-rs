@@ -148,7 +148,7 @@ without the two sets of Unicode tables a small target can leave out;
 | `src/generator.rs`, `src/async.rs` | the coroutine machinery |
 | `src/buffer.rs` | `JSArrayBuffer` and its shared memory |
 | `crates/quickrs-libc/` | `quickjs-libc.c` |
-| `crates/qjs/` | `qjs.c` |
+| `crates/quickrs/` | `qjs.c` |
 | `crates/quickrs-test/` | `run-test262.c`'s harness role |
 | `crates/quickrs-capi/` | `quickjs.h`, as an ABI-compatible shim |
 

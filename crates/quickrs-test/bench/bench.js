@@ -6,7 +6,7 @@
  * iterations instead and prints each line as soon as it has it, so a run can
  * be watched, cut short, or compared against another build line by line.
  *
- *   quickrs crates/qjs-test/bench/bench.js [substring ...]
+ *   quickrs crates/quickrs-test/bench/bench.js [substring ...]
  *
  * Naming a substring runs only the cases that match it.
  */
