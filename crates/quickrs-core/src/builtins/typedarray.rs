@@ -211,7 +211,7 @@ fn to_int32(n: f64) -> i32 {
 }
 
 /// `ToUint8Clamp`: round half to even, then clamp.
-fn clamp_u8(n: f64) -> u8 {
+pub(crate) fn clamp_u8(n: f64) -> u8 {
     if n.is_nan() {
         return 0;
     }
@@ -327,14 +327,17 @@ impl Context {
         let ObjectData::View(view) = &b.data else {
             return 0;
         };
-        let buffer = view.buffer.clone();
-        let (len, detached) = {
-            let bb = buffer.borrow();
-            match &bb.data {
-                ObjectData::Buffer(buf) => (buf.bytes.len(), buf.detached),
-                _ => (0, true),
-            }
+        let bb = view.buffer.borrow();
+        let ObjectData::Buffer(buf) = &bb.data else {
+            return 0;
         };
+        Self::view_len(view, buf, ty)
+    }
+
+    #[inline]
+    pub(crate) fn view_len(view: &ViewData, buf: &BufferData, ty: ElementType) -> usize {
+        let len = buf.bytes.len();
+        let detached = buf.detached;
         if detached || view.byte_offset > len {
             return 0;
         }
@@ -375,21 +378,23 @@ impl Context {
 
     /// Read element `index`, or `None` when it is out of range.
     pub fn typed_array_get(&self, obj: &Gc<JsObject>, index: usize) -> Option<Value> {
-        let ty = ElementType::from_class(obj.borrow().class)?;
-        if index >= self.typed_array_length(obj) {
-            return None;
-        }
         let b = obj.borrow();
+        let ty = ElementType::from_class(b.class)?;
         let ObjectData::View(view) = &b.data else {
             return None;
         };
-        let offset = view.byte_offset + index * ty.size();
-        let buffer = view.buffer.clone();
-        drop(b);
-        let bb = buffer.borrow();
+        let bb = view.buffer.borrow();
         let ObjectData::Buffer(buf) = &bb.data else {
             return None;
         };
+        if index >= Self::view_len(view, buf, ty) {
+            return None;
+        }
+        let offset = view.byte_offset + index * ty.size();
+        if ty == ElementType::Float32 {
+            let bytes = buf.bytes.get(offset..offset + 4)?.try_into().ok()?;
+            return Some(Value::number(f32::from_le_bytes(bytes) as f64));
+        }
         read_element(&buf.bytes, offset, ty, true)
     }
 
@@ -417,22 +422,25 @@ impl Context {
         } else {
             RawElement::Number(self.to_number(value)?)
         };
-        if index >= self.typed_array_length(obj) {
-            return Ok(());
-        }
+        // Coercion above may resize or detach the backing buffer.
         let b = obj.borrow();
         let ObjectData::View(view) = &b.data else {
             return Ok(());
         };
-        let offset = view.byte_offset + index * ty.size();
-        let buffer = view.buffer.clone();
-        drop(b);
-        let mut bb = buffer.borrow_mut();
+        let mut bb = view.buffer.borrow_mut();
         if let ObjectData::Buffer(buf) = &mut bb.data {
+            if index >= Self::view_len(view, buf, ty) {
+                return Ok(());
+            }
+            let offset = view.byte_offset + index * ty.size();
             // An immutable buffer silently absorbs the write, as assigning to
             // a non-writable property does in sloppy mode.
             if !buf.immutable {
-                write_element(&mut buf.bytes, offset, ty, true, raw);
+                if let (ElementType::Float32, RawElement::Number(v)) = (ty, &raw) {
+                    buf.bytes[offset..offset + 4].copy_from_slice(&(*v as f32).to_le_bytes());
+                } else {
+                    write_element(&mut buf.bytes, offset, ty, true, raw);
+                }
             }
         }
         Ok(())
@@ -444,6 +452,8 @@ impl Context {
     /// than assumed: a request the machine -- or an embedder's memory limit --
     /// cannot meet becomes an exception instead of an abort.
     pub fn try_new_array_buffer(&mut self, len: usize, shared: bool) -> Option<Gc<JsObject>> {
+        count_event!("buffer_request");
+        self.charge_buffer(len)?;
         let bytes = if shared {
             crate::buffer::Bytes::shared(len)
         } else {
@@ -620,13 +630,13 @@ fn install_array_buffer(ctx: &mut Context, shared: bool) {
 /// A terabyte where a pointer is 64 bits wide, and half the address space where
 /// it is 32, which is past anything that could actually be allocated either
 /// way.
-const MAX_BUFFER_LENGTH: usize = if usize::BITS >= 64 {
+pub(crate) const MAX_BUFFER_LENGTH: usize = if usize::BITS >= 64 {
     1 << 40
 } else {
     1 << (usize::BITS - 1)
 };
 
-fn buffer_constructor(
+pub(crate) fn buffer_constructor(
     ctx: &mut Context,
     _this: &Value,
     args: &[Value],
@@ -636,41 +646,46 @@ fn buffer_constructor(
         return ctx.throw_type("ArrayBuffer requires 'new'");
     }
     let len = ctx.to_index(args.first().unwrap_or(&Value::Undefined))?;
-    // A request larger than the address space cannot be satisfied. The bound
-    // is written against the pointer width rather than assuming 64 bits: on a
-    // 32-bit target `1 << 40` is not a number at all.
-    if len > MAX_BUFFER_LENGTH {
+    // Coercion and the observable newTarget.prototype lookup precede
+    // allocation. An options getter may itself allocate or throw.
+    let mut maximum = None;
+    if let Some(options) = args.get(1).filter(|v| v.is_object()) {
+        let key = PropKey::from_string(&ctx.intern("maxByteLength"));
+        let max = ctx.get_property(options, &key)?;
+        if !max.is_undefined() {
+            maximum = Some(ctx.to_index(&max)?);
+        }
+    }
+    if maximum.is_some_and(|m| m < len) {
+        return ctx.throw_range("maxByteLength must be at least the initial length");
+    }
+    let target = ctx.new_target().clone();
+    let proto = if Value::same_value(&target, ctx.callee()) {
+        None
+    } else {
+        let key = PropKey::Str(ctx.names.prototype.clone());
+        ctx.get_property(&target, &key)?.as_object().cloned()
+    };
+    if len > MAX_BUFFER_LENGTH || maximum.is_some_and(|m| m > MAX_BUFFER_LENGTH) {
         return ctx.throw_range("invalid array buffer length");
+    }
+    if magic != 0 && maximum.is_some_and(|m| m > len) && !ctx.growable_shared_allowed() {
+        return ctx.throw_range("a growable SharedArrayBuffer needs the host's allocator");
     }
     let Some(buffer) = ctx.try_new_array_buffer(len, magic != 0) else {
         return ctx.throw_internal("out of memory");
     };
-
-    // `{ maxByteLength }` makes the buffer resizable, which a length-tracking
-    // view follows.
-    if let Some(options) = args.get(1) {
-        if options.is_object() {
-            let key = PropKey::from_string(&ctx.intern("maxByteLength"));
-            let max = ctx.get_property(options, &key)?;
-            if !max.is_undefined() {
-                let max = ctx.to_index(&max)?;
-                if max < len {
-                    return ctx.throw_range("maxByteLength must be at least the initial length");
-                }
-                // Room to grow into has to be reserved, which an embedder may
-                // reserve the right to do itself.
-                if magic != 0 && max > len && !ctx.growable_shared_allowed() {
-                    return ctx
-                        .throw_range("a growable SharedArrayBuffer needs the host's allocator");
-                }
-                if let ObjectData::Buffer(b) = &mut buffer.borrow_mut().data {
-                    b.max_byte_length = Some(max);
-                    // A growable shared buffer reserves its maximum now: the
-                    // memory other agents hold must not move when it grows.
-                    if magic != 0 {
-                        b.bytes = crate::buffer::Bytes::shared_reserved(len, max);
-                    }
-                }
+    if let Some(proto) = proto {
+        buffer.borrow_mut().set_proto(Some(proto));
+    }
+    if let Some(max) = maximum {
+        if magic != 0 && ctx.charge_buffer(max - len).is_none() {
+            return ctx.throw_range("buffer budget exceeded");
+        }
+        if let ObjectData::Buffer(b) = &mut buffer.borrow_mut().data {
+            b.max_byte_length = Some(max);
+            if magic != 0 {
+                b.bytes = crate::buffer::Bytes::shared_reserved(len, max);
             }
         }
     }
@@ -687,7 +702,12 @@ fn this_buffer(ctx: &mut Context, this: &Value) -> JsResult<Gc<JsObject>> {
     Ok(o.clone())
 }
 
-fn buffer_byte_length(ctx: &mut Context, this: &Value, _a: &[Value], _m: i32) -> JsResult<Value> {
+pub(crate) fn buffer_byte_length(
+    ctx: &mut Context,
+    this: &Value,
+    _a: &[Value],
+    _m: i32,
+) -> JsResult<Value> {
     let b = this_buffer(ctx, this)?;
     let n = match &b.borrow().data {
         ObjectData::Buffer(buf) if !buf.detached => buf.bytes.len(),
@@ -759,6 +779,13 @@ fn buffer_resize(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) ->
     if magic == GROW_ONLY && requested < current {
         return ctx.throw_range("invalid array buffer length");
     }
+    if magic != GROW_ONLY
+        && ctx
+            .charge_buffer(requested.saturating_sub(current))
+            .is_none()
+    {
+        return ctx.throw_range("buffer budget exceeded");
+    }
     let resized = match &mut b.borrow_mut().data {
         // Growing zero-fills, which is what a fresh allocation would give.
         ObjectData::Buffer(buf) => buf.bytes.resize(requested, 0),
@@ -800,12 +827,15 @@ fn buffer_slice_immutable(
         Some(v) if !v.is_undefined() => relative_index(ctx, Some(v), len)?,
         _ => len,
     };
+    if ctx.charge_buffer(end.saturating_sub(start)).is_none() {
+        return ctx.throw_range("buffer budget exceeded");
+    }
     let slice = if start < end {
         bytes[start..end].to_vec()
     } else {
         Vec::new()
     };
-    let out = ctx.new_array_buffer(slice.len(), magic != 0);
+    let out = ctx.new_array_buffer(0, magic != 0);
     if let ObjectData::Buffer(buf) = &mut out.borrow_mut().data {
         buf.bytes = slice.into();
         buf.immutable = true;
@@ -878,6 +908,13 @@ fn buffer_transfer(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) 
     // The resize happens while the source is still attached: if the host
     // refuses, nothing has been disturbed and the source is left as it was.
     if let Some(n) = requested {
+        let current = match &b.borrow().data {
+            ObjectData::Buffer(buf) => buf.bytes.len(),
+            _ => 0,
+        };
+        if ctx.charge_buffer(n.saturating_sub(current)).is_none() {
+            return ctx.throw_range("buffer budget exceeded");
+        }
         let resized = match &mut b.borrow_mut().data {
             ObjectData::Buffer(buf) if !buf.detached => buf.bytes.resize(n, 0),
             ObjectData::Buffer(_) => return ctx.throw_type("the buffer is already detached"),
@@ -894,7 +931,7 @@ fn buffer_transfer(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) 
         }
         _ => return ctx.throw_type("the buffer is already detached"),
     };
-    let out = ctx.new_array_buffer(bytes.len(), false);
+    let out = ctx.new_array_buffer(0, false);
     if let ObjectData::Buffer(buf) = &mut out.borrow_mut().data {
         buf.bytes = bytes;
         buf.max_byte_length = if fixed { None } else { max };
@@ -958,6 +995,8 @@ fn install_typed_arrays(ctx: &mut Context) {
     ctx.define_method(&base_proto, "map", ta_map, 1, MAP);
     ctx.define_method(&base_proto, "filter", ta_map, 1, FILTER);
 
+    ctx.define_method(&base_proto, "forEach", ta_for_each, 1, 0);
+
     // The generic iteration methods work by reading `length` and indexing, so
     // the `Array.prototype` implementations apply unchanged.
     let array_proto = ctx
@@ -966,7 +1005,6 @@ fn install_typed_arrays(ctx: &mut Context) {
         .clone()
         .expect("installed earlier");
     for name in [
-        "forEach",
         "find",
         "findIndex",
         "findLast",
@@ -1066,7 +1104,25 @@ fn ta_to_string_tag(_ctx: &mut Context, this: &Value, _a: &[Value], _m: i32) -> 
     })
 }
 
-fn ta_constructor(ctx: &mut Context, _this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+pub(crate) fn ta_constructor(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
+    let target = ctx.new_target().clone();
+    if Value::same_value(&target, ctx.callee()) || target.is_undefined() {
+        return make_typed_array(ctx, args, magic);
+    }
+    let key = PropKey::Str(ctx.names.prototype.clone());
+    let proto = ctx.get_property(&target, &key)?.as_object().cloned();
+    let value = make_typed_array(ctx, args, magic)?;
+    if let (Some(p), Value::Object(o)) = (proto, &value) {
+        o.borrow_mut().set_proto(Some(p))
+    }
+    Ok(value)
+}
+fn make_typed_array(ctx: &mut Context, args: &[Value], magic: i32) -> JsResult<Value> {
     if !ctx.is_constructing() {
         return ctx.throw_type("a typed array constructor requires 'new'");
     }
@@ -1215,6 +1271,55 @@ fn this_typed_array(ctx: &mut Context, this: &Value) -> JsResult<(Gc<JsObject>, 
     }
 }
 
+/// Methods that validate a typed array must distinguish an empty view
+/// from a detached or out-of-bounds view, even if both report length 0.
+pub(super) fn checked_length(
+    ctx: &mut Context,
+    obj: &Gc<JsObject>,
+    ty: ElementType,
+    writing: bool,
+) -> JsResult<usize> {
+    let result = (|| {
+        let b = obj.borrow();
+        let ObjectData::View(view) = &b.data else {
+            return None;
+        };
+        let bb = view.buffer.borrow();
+        let ObjectData::Buffer(buf) = &bb.data else {
+            return None;
+        };
+        let room = buf.bytes.len().checked_sub(view.byte_offset)?;
+        if buf.detached || (writing && buf.immutable) || view.byte_length.is_some_and(|n| n > room)
+        {
+            return None;
+        }
+        Some(view.byte_length.unwrap_or(room) / ty.size())
+    })();
+    result.ok_or_else(|| ctx.type_error("invalid typed array view"))
+}
+
+fn ta_for_each(ctx: &mut Context, this: &Value, args: &[Value], _: i32) -> JsResult<Value> {
+    let (obj, ty) = this_typed_array(ctx, this)?;
+    let len = checked_length(ctx, &obj, ty, false)?;
+    let callback = args.first().unwrap_or(&Value::Undefined);
+    if !ctx.is_callable(callback) {
+        return ctx.throw_type("the callback must be callable");
+    }
+    let bound = args.get(1).unwrap_or(&Value::Undefined);
+    for i in 0..len {
+        if i % 256 == 255 && !ctx.tick() {
+            return Err(ctx.instruction_limit());
+        }
+        let v = ctx.typed_array_get(&obj, i).unwrap_or(Value::Undefined);
+        ctx.call_array_callback(
+            callback.clone(),
+            bound.clone(),
+            [v, Value::number(i as f64), this.clone()],
+        )?;
+    }
+    Ok(Value::Undefined)
+}
+
 fn ta_length(ctx: &mut Context, this: &Value, _a: &[Value], _m: i32) -> JsResult<Value> {
     let (o, _) = this_typed_array(ctx, this)?;
     Ok(Value::number(ctx.typed_array_length(&o) as f64))
@@ -1248,32 +1353,155 @@ fn ta_buffer(ctx: &mut Context, this: &Value, _a: &[Value], _m: i32) -> JsResult
     })
 }
 
-fn ta_set(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
-    let (target, _) = this_typed_array(ctx, this)?;
+/// Bulk Float32 stores. No reentrant operations while either backing store
+/// is borrowed. Exotic, sparse, shared and coercing inputs use normal Set.
+fn copy_floats(ctx: &Context, target: &Gc<JsObject>, source: &Gc<JsObject>, offset: usize) -> bool {
+    let room = ctx.typed_array_length(target);
+    if offset > room {
+        return false;
+    }
+    let t = target.borrow();
+    let ObjectData::View(tv) = &t.data else {
+        return false;
+    };
+    let start = tv.byte_offset + offset * 4;
+    let src = source.borrow();
+    if let Some(a) = src.array() {
+        if !a.dense
+            || a.length as usize != a.elements.len()
+            || a.elements.len() > room - offset
+            || (a.elements.len() != 4 && !a.elements.iter().all(Value::is_number))
+        {
+            return false;
+        }
+        let mut store = tv.buffer.borrow_mut();
+        let ObjectData::Buffer(dst) = &mut store.data else {
+            return false;
+        };
+        if dst.shared || dst.detached || dst.immutable {
+            return false;
+        }
+        let Some(part) = dst.bytes.get_mut(start..start + 4 * a.elements.len()) else {
+            return false;
+        };
+        // Check all four lanes of a vector before
+        // committing so coercing input can fall back without partial writes.
+        if let [x, y, z, w] = a.elements.as_slice() {
+            let (Some(x), Some(y), Some(z), Some(w)) =
+                (x.as_f64(), y.as_f64(), z.as_f64(), w.as_f64())
+            else {
+                return false;
+            };
+            for (bytes, n) in part.chunks_exact_mut(4).zip([x, y, z, w]) {
+                bytes.copy_from_slice(&(n as f32).to_le_bytes());
+            }
+            return true;
+        }
+        for (v, b) in a.elements.iter().zip(part.chunks_exact_mut(4)) {
+            b.copy_from_slice(&(v.as_f64().unwrap() as f32).to_le_bytes());
+        }
+        return true;
+    }
+    if ElementType::from_class(src.class) != Some(ElementType::Float32) {
+        return false;
+    }
+    let ObjectData::View(sv) = &src.data else {
+        return false;
+    };
+    let n = ctx.typed_array_length(source);
+    if n > room - offset || n == 0 {
+        return false;
+    }
+    let range = sv.byte_offset..sv.byte_offset + n * 4;
+    let mut store = tv.buffer.borrow_mut();
+    let ObjectData::Buffer(dst) = &mut store.data else {
+        return false;
+    };
+    if dst.shared || dst.detached || dst.immutable {
+        return false;
+    }
+    if Gc::ptr_eq(&sv.buffer, &tv.buffer) {
+        dst.bytes.copy_within(range, start);
+    } else {
+        let other = sv.buffer.borrow();
+        let ObjectData::Buffer(input) = &other.data else {
+            return false;
+        };
+        if input.shared || input.detached {
+            return false;
+        }
+        dst.bytes[start..start + n * 4].copy_from_slice(&input.bytes[range]);
+    }
+    true
+}
+
+pub(crate) fn ta_set(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
+    let (target, ty) = this_typed_array(ctx, this)?;
+    if let ObjectData::View(view) = &target.borrow().data {
+        if matches!(&view.buffer.borrow().data,ObjectData::Buffer(b) if b.immutable) {
+            return ctx.throw_type("immutable typed array");
+        }
+    }
     let source = args.first().cloned().unwrap_or(Value::Undefined);
     let offset = match args.get(1) {
         Some(v) => ctx.to_index(v)?,
         None => 0,
     };
-    let items = match &source {
-        Value::Object(o) if ElementType::from_class(o.borrow().class).is_some() => {
-            let n = ctx.typed_array_length(o);
+    let room = checked_length(ctx, &target, ty, true)?;
+    if let (ElementType::Float32, Value::Object(o)) = (ty, &source) {
+        if copy_floats(ctx, &target, o, offset) {
+            return Ok(Value::Undefined);
+        }
+    }
+    if let (Some(source_ty), Value::Object(o)) = (Context::typed_array_type(&source), &source) {
+        let n = checked_length(ctx, o, source_ty, false)?;
+        if offset > room || n > room - offset {
+            return ctx.throw_range("the source is too large for the target");
+        }
+        if source_ty.is_bigint() != ty.is_bigint() {
+            return ctx.throw_type("incompatible typed array content types");
+        }
+        // Snapshot only for aliased stores. Conversion of typed values never runs JS.
+        let aliases = matches!((&target.borrow().data,&o.borrow().data),
+            (ObjectData::View(a), ObjectData::View(b)) if Gc::ptr_eq(&a.buffer,&b.buffer));
+        let items = aliases.then(|| {
             (0..n)
                 .map(|i| ctx.typed_array_get(o, i).unwrap_or(Value::Undefined))
-                .collect()
+                .collect::<Vec<_>>()
+        });
+        for i in 0..n {
+            if let Some(values) = &items {
+                ctx.typed_array_set(&target, offset + i, &values[i])?;
+            } else {
+                let v = ctx.typed_array_get(o, i).unwrap_or(Value::Undefined);
+                ctx.typed_array_set(&target, offset + i, &v)?;
+            }
         }
-        _ => ctx.array_like_to_vec(&source)?,
-    };
-    if offset + items.len() > ctx.typed_array_length(&target) {
-        return ctx.throw_range("the source is too large for the target");
-    }
-    for (i, v) in items.iter().enumerate() {
-        ctx.typed_array_set(&target, offset + i, v)?;
+    } else {
+        // Get and convert each value immediately. Getters may observe prior
+        // writes, resize the backing store or throw after partial progress.
+        let obj = Value::Object(ctx.to_object(&source)?);
+        let n = ctx.length_of(&obj)?;
+        if offset > room || n > (room - offset) as u64 {
+            return ctx.throw_range("the source is too large for the target");
+        }
+        for i in 0..n {
+            if i % 256 == 255 && !ctx.tick() {
+                return Err(ctx.instruction_limit());
+            }
+            let v = ctx.get_property(&obj, &super::function::index_key(i))?;
+            ctx.typed_array_set(&target, offset + i as usize, &v)?;
+        }
     }
     Ok(Value::Undefined)
 }
 
-fn ta_subarray(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
+pub(crate) fn ta_subarray(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    _m: i32,
+) -> JsResult<Value> {
     let (o, ty) = this_typed_array(ctx, this)?;
     let len = ctx.typed_array_length(&o);
     let (buffer, base, tracking) = match &o.borrow().data {
@@ -1302,7 +1530,7 @@ fn ta_subarray(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsRe
 
 fn ta_slice(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
     let (o, ty) = this_typed_array(ctx, this)?;
-    let len = ctx.typed_array_length(&o);
+    let len = checked_length(ctx, &o, ty, false)?;
     let start = relative_index(ctx, args.first(), len)?;
     let end = match args.get(1) {
         Some(v) if !v.is_undefined() => relative_index(ctx, Some(v), len)?,
@@ -1310,6 +1538,13 @@ fn ta_slice(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResul
     };
     let count = end.saturating_sub(start);
     let (target, out) = species_create(ctx, this, ty, &[Value::number(count as f64)])?;
+    // Start/end conversion and species construction can invalidate the
+    // source. A zero-length copy performs no further source access.
+    let count = if count == 0 {
+        0
+    } else {
+        count.min(checked_length(ctx, &o, ty, false)?.saturating_sub(start))
+    };
     // Copied one element at a time in increasing order, re-reading the source
     // each time: a species result that overlaps the source sees its own writes,
     // which is what the specification prescribes.
@@ -1397,7 +1632,7 @@ fn install_data_view(ctx: &mut Context) {
 }
 
 /// The element types `DataView` exposes, with the names its methods use.
-static DV_TYPES: &[(ElementType, &str)] = &[
+pub(crate) static DV_TYPES: &[(ElementType, &str)] = &[
     (ElementType::Int8, "Int8"),
     (ElementType::Uint8, "Uint8"),
     (ElementType::Int16, "Int16"),
@@ -1418,16 +1653,16 @@ fn dv_constructor(ctx: &mut Context, _this: &Value, args: &[Value], _m: i32) -> 
     let Some(Value::Object(buffer)) = args.first().cloned() else {
         return ctx.throw_type("the first argument must be an ArrayBuffer");
     };
-    let (buffer_len, detached) = match &buffer.borrow().data {
-        ObjectData::Buffer(b) => (b.bytes.len(), b.detached),
-        _ => return ctx.throw_type("the first argument must be an ArrayBuffer"),
-    };
-    if detached {
-        return ctx.throw_type("the buffer is detached");
+    if !matches!(&buffer.borrow().data, ObjectData::Buffer(_)) {
+        return ctx.throw_type("the first argument must be an ArrayBuffer");
     }
     let offset = match args.get(1) {
         Some(v) => ctx.to_index(v)?,
         None => 0,
+    };
+    let buffer_len = match &buffer.borrow().data {
+        ObjectData::Buffer(b) if !b.detached => b.bytes.len(),
+        _ => return ctx.throw_type("the buffer is detached"),
     };
     if offset > buffer_len {
         return ctx.throw_range("the byte offset is out of range");
@@ -1435,7 +1670,7 @@ fn dv_constructor(ctx: &mut Context, _this: &Value, args: &[Value], _m: i32) -> 
     let byte_length = match args.get(2) {
         Some(v) if !v.is_undefined() => {
             let n = ctx.to_index(v)?;
-            if offset + n > buffer_len {
+            if n > buffer_len - offset {
                 return ctx.throw_range("the length is out of range");
             }
             Some(n)
@@ -1453,7 +1688,16 @@ fn dv_constructor(ctx: &mut Context, _this: &Value, args: &[Value], _m: i32) -> 
             }
         }
     };
-    let proto = ctx.intrinsics.data_view_prototype.clone();
+    let proto = ctx.prototype_from_new_target(ctx.intrinsics.data_view_prototype.clone())?;
+    // Converting the length and reading the prototype can both run user code.
+    match &buffer.borrow().data {
+        ObjectData::Buffer(b) if !b.detached => {
+            if offset > b.bytes.len() || byte_length.unwrap_or(0) > b.bytes.len() - offset {
+                return ctx.throw_range("the view is out of range");
+            }
+        }
+        _ => return ctx.throw_type("the buffer is detached"),
+    }
     let obj = ctx.alloc_object(JsObject::with_data(
         ClassId::DataView,
         proto,
@@ -1487,12 +1731,13 @@ fn dv_buffer(ctx: &mut Context, this: &Value, _a: &[Value], _m: i32) -> JsResult
 
 fn dv_byte_length(ctx: &mut Context, this: &Value, _a: &[Value], _m: i32) -> JsResult<Value> {
     let o = this_data_view(ctx, this)?;
-    let n = ctx.view_byte_length(&o);
+    let n = checked_length(ctx, &o, ElementType::Uint8, false)?;
     Ok(Value::number(n as f64))
 }
 
 fn dv_byte_offset(ctx: &mut Context, this: &Value, _a: &[Value], _m: i32) -> JsResult<Value> {
     let o = this_data_view(ctx, this)?;
+    checked_length(ctx, &o, ElementType::Uint8, false)?;
     let n = match &o.borrow().data {
         ObjectData::View(v) => v.byte_offset,
         _ => 0,
@@ -1500,14 +1745,19 @@ fn dv_byte_offset(ctx: &mut Context, this: &Value, _a: &[Value], _m: i32) -> JsR
     Ok(Value::number(n as f64))
 }
 
-fn dv_get(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+pub(crate) fn dv_get(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
     let (ty, _) = DV_TYPES[magic as usize];
     let o = this_data_view(ctx, this)?;
     let index = ctx.to_index(args.first().unwrap_or(&Value::Undefined))?;
     // A single-byte type has no byte order, so the flag is ignored for it.
     let little = args.get(1).map(|v| v.to_boolean()).unwrap_or(false);
 
-    let len = ctx.view_byte_length(&o);
+    let len = checked_length(ctx, &o, ElementType::Uint8, false)?;
     let (buffer, base) = match &o.borrow().data {
         ObjectData::View(v) => (v.buffer.clone(), v.byte_offset),
         _ => return ctx.throw_type("not a DataView"),
@@ -1525,9 +1775,20 @@ fn dv_get(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResu
     Ok(read_element(&buf.bytes, base + index, ty, little).unwrap_or(Value::Undefined))
 }
 
-fn dv_set(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+pub(crate) fn dv_set(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
     let (ty, _) = DV_TYPES[magic as usize];
     let o = this_data_view(ctx, this)?;
+    // Immutable views reject writes before either argument can run script.
+    if let ObjectData::View(view) = &o.borrow().data {
+        if matches!(&view.buffer.borrow().data, ObjectData::Buffer(buf) if buf.immutable) {
+            return ctx.throw_type("immutable DataView");
+        }
+    }
     let index = ctx.to_index(args.first().unwrap_or(&Value::Undefined))?;
     let value = args.get(1).cloned().unwrap_or(Value::Undefined);
     let little = args.get(2).map(|v| v.to_boolean()).unwrap_or(false);
@@ -1542,7 +1803,7 @@ fn dv_set(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResu
         RawElement::Number(ctx.to_number(&value)?)
     };
 
-    let len = ctx.view_byte_length(&o);
+    let len = checked_length(ctx, &o, ElementType::Uint8, true)?;
     let (buffer, base) = match &o.borrow().data {
         ObjectData::View(v) => (v.buffer.clone(), v.byte_offset),
         _ => return ctx.throw_type("not a DataView"),
@@ -1654,7 +1915,10 @@ fn species_create(
             return ctx.throw_type("the species constructor returned too short an array");
         }
     }
-    let _ = out_ty;
+    if out_ty.is_bigint() != ty.is_bigint() {
+        return ctx.throw_type("incompatible typed array species");
+    }
+    checked_length(ctx, &obj, out_ty, args.len() == 1)?;
     Ok((obj, out))
 }
 
@@ -1715,7 +1979,9 @@ fn ta_with(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult
     }
     let actual = actual as usize;
 
-    let buffer = ctx.new_array_buffer(len * ty.size(), false);
+    let Some(buffer) = ctx.try_new_array_buffer(len * ty.size(), false) else {
+        return ctx.throw_internal("out of memory");
+    };
     let out = ctx.new_typed_array(ty, buffer, 0, Some(len * ty.size()));
     for i in 0..len {
         let v = if i == actual {
@@ -1734,7 +2000,9 @@ fn ta_with(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult
 fn ta_to_reversed(ctx: &mut Context, this: &Value, _a: &[Value], _m: i32) -> JsResult<Value> {
     let (o, ty) = this_typed_array(ctx, this)?;
     let len = ctx.typed_array_length(&o);
-    let buffer = ctx.new_array_buffer(len * ty.size(), false);
+    let Some(buffer) = ctx.try_new_array_buffer(len * ty.size(), false) else {
+        return ctx.throw_internal("out of memory");
+    };
     let out = ctx.new_typed_array(ty, buffer, 0, Some(len * ty.size()));
     for i in 0..len {
         let v = ctx
@@ -1964,7 +2232,7 @@ fn ta_map(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResu
         return ctx.throw_type("the callback must be callable");
     }
     let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
-    let len = ctx.typed_array_length(&o);
+    let len = checked_length(ctx, &o, ty, false)?;
 
     if magic == MAP {
         let (target, out) = species_create(ctx, this, ty, &[Value::number(len as f64)])?;

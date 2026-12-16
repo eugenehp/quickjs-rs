@@ -10,6 +10,8 @@ pub mod compile;
 pub mod exec;
 pub mod parser;
 pub mod program;
+#[cfg(feature = "unicode-properties")]
+mod scripts;
 
 pub use compile::Program;
 pub use program::Flags;

@@ -119,6 +119,20 @@ fn escape(ctx: &mut Context, _t: &Value, args: &[Value], _m: i32) -> JsResult<Va
 impl Context {
     /// Build a `RegExp` object, compiling the pattern.
     pub fn new_regexp(&mut self, pattern: JsStr, flags: JsStr) -> JsResult<Value> {
+        self.make_regexp(pattern, flags, false)
+    }
+
+    pub(crate) fn regexp_literal(&mut self, pattern: JsStr, flags: JsStr) -> JsResult<Value> {
+        // A literal may share its immutable code, never its mutable lastIndex.
+        if let Some((source, modifiers, program)) = &self.literal_program {
+            if Ptr::ptr_eq(source, &pattern) && Ptr::ptr_eq(modifiers, &flags) {
+                return self.instantiate_regexp(pattern, flags, program.clone());
+            }
+        }
+        self.make_regexp(pattern, flags, true)
+    }
+
+    fn make_regexp(&mut self, pattern: JsStr, flags: JsStr, literal: bool) -> JsResult<Value> {
         let parsed = match Flags::parse(&flags) {
             Ok(f) => f,
             Err(e) => return Err(self.syntax_error(&e)),
@@ -129,6 +143,22 @@ impl Context {
             // script that compares messages should see exactly what it said.
             Err(e) => return Err(self.syntax_error(&e)),
         };
+        if literal
+            && pattern.len() <= 128
+            && program.ops.len() <= 256
+            && program.classes.len() <= 16
+        {
+            self.literal_program = Some((pattern.clone(), flags.clone(), program.clone()));
+        }
+        self.instantiate_regexp(pattern, flags, program)
+    }
+
+    fn instantiate_regexp(
+        &mut self,
+        pattern: JsStr,
+        flags: JsStr,
+        program: Ptr<regexp::Program>,
+    ) -> JsResult<Value> {
         let proto = self.intrinsics.regexp_prototype.clone();
         let obj = self.alloc_object(JsObject::with_data(
             ClassId::RegExp,
@@ -172,17 +202,21 @@ impl Context {
 
     /// `RegExpBuiltinExec`: run the pattern and build the result array.
     pub fn regexp_exec(&mut self, re: &Value, text: &JsStr) -> JsResult<Value> {
+        self.match_regexp(re, text, true)
+    }
+
+    // test() still runs the matcher and updates lastIndex, but no capture
+    // array, groups, indices or substrings can escape the boolean query.
+    fn match_regexp(&mut self, re: &Value, text: &JsStr, materialize: bool) -> JsResult<Value> {
         let (program, flags, _) = self.regexp_parts(re)?;
         let last_index_key = PropKey::from_string(&self.intern("lastIndex"));
 
-        // Only a global or sticky pattern consults and updates `lastIndex`.
+        // RegExpBuiltinExec performs Get and ToLength even when the
+        // starting position will be reset to zero.
+        let last = self.get_property(re, &last_index_key)?;
+        let position = self.to_length(&last)?;
         let uses_index = flags.global || flags.sticky;
-        let start = if uses_index {
-            let v = self.get_property(re, &last_index_key)?;
-            self.to_length(&v)? as usize
-        } else {
-            0
-        };
+        let start = if uses_index { position as usize } else { 0 };
         if start > text.len() {
             if uses_index {
                 self.set_property(re, &last_index_key, Value::Int(0), true)?;
@@ -205,7 +239,29 @@ impl Context {
             self.set_property(re, &last_index_key, Value::number(match_end as f64), true)?;
         }
 
+        if !materialize {
+            return Ok(Value::Bool(true));
+        }
         self.build_match_result(&program, text, &caps, match_start, flags.indices)
+    }
+
+    // Populate names in source order. An unmatched arm of a disjunction
+    // must not overwrite a participating capture with the same name.
+    fn match_groups(&mut self, program: &regexp::Program, values: &[Value]) -> Value {
+        if !program.group_names.iter().skip(1).any(Option::is_some) {
+            return Value::Undefined;
+        }
+        let g = self.new_object();
+        g.borrow_mut().set_proto(None);
+        for (i, name) in program.group_names.iter().enumerate().skip(1) {
+            let Some(name) = name else { continue };
+            let key = PropKey::from_string(name);
+            let v = &values[i];
+            if !v.is_undefined() || !g.borrow().has_own(&key) {
+                self.define_own(&g, key, Property::data(v.clone(), PropFlags::C_W_E));
+            }
+        }
+        Value::Object(g)
     }
 
     /// Assemble the array `exec` returns: the matched text, each group, and the
@@ -231,6 +287,7 @@ impl Context {
                 },
             );
         }
+        let groups = self.match_groups(program, &items);
         let arr = self.new_array_from(items);
 
         self.define_value(
@@ -241,31 +298,6 @@ impl Context {
         );
         self.define_value(&arr, "input", Value::Str(text.clone()), PropFlags::C_W_E);
 
-        // `groups` is an object of the named captures, or `undefined` when the
-        // pattern has none.
-        let has_names = program.group_names.iter().skip(1).any(|n| n.is_some());
-        let groups = if has_names {
-            let g = self.new_object();
-            g.borrow_mut().set_proto(None);
-            for (i, name) in program.group_names.iter().enumerate().skip(1) {
-                let Some(name) = name else { continue };
-                let v = match (
-                    caps.get(i * 2).copied().flatten(),
-                    caps.get(i * 2 + 1).copied().flatten(),
-                ) {
-                    (Some(a), Some(b)) if b >= a => Value::Str(JsString::substring(text, a, b)),
-                    _ => Value::Undefined,
-                };
-                self.define_own(
-                    &g,
-                    PropKey::from_string(name),
-                    Property::data(v, PropFlags::C_W_E),
-                );
-            }
-            Value::Object(g)
-        } else {
-            Value::Undefined
-        };
         self.define_value(&arr, "groups", groups, PropFlags::C_W_E);
 
         // The `d` flag adds an `indices` array parallel to the groups.
@@ -288,7 +320,9 @@ impl Context {
                     },
                 );
             }
+            let groups = self.match_groups(program, &pairs);
             let idx = self.new_array_from(pairs);
+            self.define_value(&idx, "groups", groups, PropFlags::C_W_E);
             self.define_value(&arr, "indices", Value::Object(idx), PropFlags::C_W_E);
         }
 
@@ -300,6 +334,7 @@ fn constructor(ctx: &mut Context, _this: &Value, args: &[Value], _m: i32) -> JsR
     let pattern = args.first().cloned().unwrap_or(Value::Undefined);
     let flags_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
 
+    let proto = ctx.prototype_from_new_target(ctx.intrinsics.regexp_prototype.clone())?;
     // `RegExp(re)` reuses the source, and `RegExp(re, f)` replaces the flags.
     let (source, flags) = if let Value::Object(o) = &pattern {
         let existing = match &o.borrow().data {
@@ -337,7 +372,11 @@ fn constructor(ctx: &mut Context, _this: &Value, args: &[Value], _m: i32) -> JsR
         };
         (source, flags)
     };
-    ctx.new_regexp(source, flags)
+    let result = ctx.new_regexp(source, flags)?;
+    if let Value::Object(obj) = &result {
+        obj.borrow_mut().set_proto(proto);
+    }
+    Ok(result)
 }
 
 /// `RegExp.prototype.compile`, which replaces the pattern in place.
@@ -367,14 +406,14 @@ fn compile_method(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> J
     Ok(this.clone())
 }
 
-fn exec(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
+pub(crate) fn exec(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
     let text = ctx.to_js_string(args.first().unwrap_or(&Value::Undefined))?;
     ctx.regexp_exec(this, &text)
 }
 
-fn test(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
+pub(crate) fn test(ctx: &mut Context, this: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
     let text = ctx.to_js_string(args.first().unwrap_or(&Value::Undefined))?;
-    let r = ctx.regexp_exec(this, &text)?;
+    let r = ctx.match_regexp(this, &text, false)?;
     Ok(Value::Bool(!r.is_null()))
 }
 

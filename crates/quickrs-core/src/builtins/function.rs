@@ -131,7 +131,12 @@ fn column_number(
 }
 
 /// `Function.prototype.call`.
-fn call(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn call(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     if !ctx.is_callable(this) {
         return ctx.throw_type("Function.prototype.call called on a non-function");
     }
@@ -141,7 +146,12 @@ fn call(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResul
 }
 
 /// `Function.prototype.apply`.
-fn apply(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn apply(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     if !ctx.is_callable(this) {
         return ctx.throw_type("Function.prototype.apply called on a non-function");
     }
@@ -151,6 +161,9 @@ fn apply(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResu
     let call_args = if list.is_nullish() {
         Vec::new()
     } else {
+        if !list.is_object() {
+            return ctx.throw_type("apply expects an object argument list");
+        }
         ctx.array_like_to_vec(&list)?
     };
     ctx.call(this.clone(), target_this, &call_args)
@@ -165,7 +178,8 @@ fn bind(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResul
     let bound_args: Vec<Value> = args.iter().skip(1).cloned().collect();
     let extra = bound_args.len() as f64;
 
-    let proto = ctx.intrinsics.function_prototype.clone();
+    let target = this.as_object().expect("callable target");
+    let proto = ctx.get_prototype_of(target)?;
     let f = ctx.alloc_object(JsObject::with_data(
         ClassId::BoundFunction,
         proto,
@@ -178,7 +192,12 @@ fn bind(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResul
 
     // The bound function's `length` is the target's less the bound arguments,
     // floored at zero, and its name is "bound " followed by the target's.
-    let target_len = ctx.get_property(this, &PropKey::Str(ctx.names.length.clone()))?;
+    let key = PropKey::Str(ctx.names.length.clone());
+    let target_len = if ctx.get_own_property(target, &key)?.is_some() {
+        ctx.get_property(this, &key)?
+    } else {
+        Value::Undefined
+    };
     let len = if target_len.is_number() {
         (ctx.to_integer_or_infinity(&target_len)? - extra).max(0.0)
     } else {

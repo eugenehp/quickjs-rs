@@ -515,6 +515,25 @@ impl<'a> Lexer<'a> {
     /// whether any escape was used.
     fn scan_identifier_name(&mut self) -> LexResult<(JsStr, bool)> {
         let start = self.pos;
+        // Most names do not contain escapes or multi-byte code units.
+        // Stop before either and let the Unicode scanner take over at
+        // the same byte offset, preserving its first-character rule.
+        let bytes = self.src.as_bytes();
+        if matches!(
+            bytes.get(start),
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$')
+        ) {
+            self.pos += 1;
+            while matches!(
+                bytes.get(self.pos),
+                Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$')
+            ) {
+                self.pos += 1;
+            }
+            if !matches!(bytes.get(self.pos), Some(b'\\' | 128..=255)) {
+                return Ok((self.intern.intern(&self.src[start..self.pos]), false));
+            }
+        }
         let mut escaped = false;
         let mut buf: Option<String> = None;
 

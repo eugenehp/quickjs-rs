@@ -326,20 +326,10 @@ impl Context {
         match &prim {
             Value::BigInt(b) => Ok(b.clone()),
             Value::Bool(b) => Ok(Ptr::new(BigInt::from_i64(*b as i64))),
-            Value::Str(s) => {
-                let text = s.to_string_lossy();
-                let trimmed = text.trim_matches(|c: char| {
-                    crate::unicode::is_white_space(c as u32)
-                        || crate::unicode::is_line_terminator(c as u32)
-                });
-                if trimmed.is_empty() {
-                    return Ok(Ptr::new(BigInt::zero()));
-                }
-                match parse_bigint_literal(trimmed) {
-                    Some(b) => Ok(Ptr::new(b)),
-                    None => Err(self.syntax_error("cannot convert string to a BigInt")),
-                }
-            }
+            Value::Str(s) => match string_integer(s) {
+                Some(b) => Ok(Ptr::new(b)),
+                None => Err(self.syntax_error("cannot convert string to a BigInt")),
+            },
             Value::Int(_) | Value::Float(_) => {
                 self.throw_type("cannot convert a number to a BigInt")
             }
@@ -352,6 +342,7 @@ impl Context {
     /// `GetV`: read a property from any value, boxing primitives as needed
     /// without materialising a wrapper object for the common cases.
     pub fn get_property(&mut self, target: &Value, key: &PropKey) -> JsResult<Value> {
+        count_event!("generic_read");
         // An own data property of an ordinary object is what almost every read
         // is, and answering it here costs neither a call nor a reference taken
         // and given back on the object.
@@ -431,14 +422,7 @@ impl Context {
         let names = crate::object::OwnKeyNames {
             length: self.names.length.clone(),
         };
-        let mut keys = obj.borrow().own_keys(&names);
-        // A private symbol names a property only its holder knows about, so it
-        // is invisible to every enumeration -- `Object.getOwnPropertySymbols`,
-        // `Reflect.ownKeys`, spread and the rest.
-        keys.retain(|k| match k {
-            PropKey::Sym(s) => s.kind != crate::symbol::SymbolKind::Private,
-            _ => true,
-        });
+        let keys = obj.borrow().own_keys(&names);
         Ok(keys)
     }
 
@@ -519,8 +503,31 @@ impl Context {
         if Context::is_proxy(&Value::Object(obj.clone())) {
             return self.proxy_set_prototype(obj, proto);
         }
-        if !obj.borrow().is_extensible() {
-            return Ok(false);
+        {
+            let current = obj.borrow();
+            let same = match (current.proto(), &proto) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Gc::ptr_eq(a, b),
+                _ => false,
+            };
+            if same {
+                return Ok(true);
+            }
+            if !current.is_extensible() {
+                return Ok(false);
+            }
+        }
+        // OrdinarySetPrototypeOf stops at an exotic [[GetPrototypeOf]].
+        let mut cursor = proto.clone();
+        while let Some(candidate) = cursor {
+            if Gc::ptr_eq(&candidate, obj) {
+                return Ok(false);
+            }
+            let parent = candidate.borrow();
+            if matches!(parent.data, ObjectData::Proxy(_)) {
+                break;
+            }
+            cursor = parent.proto().cloned();
         }
         obj.borrow_mut().set_proto(proto);
         Ok(true)
@@ -565,6 +572,38 @@ impl Context {
         key: &PropKey,
         receiver: &Value,
     ) -> JsResult<Value> {
+        // Inspect ordinary named descriptors once per level. Hold no
+        // borrows across user getters and keep the original receiver.
+        // Exotic and lazy descriptors defer to the full algorithm below.
+        if matches!(key, PropKey::Str(_)) {
+            let mut current = obj.clone();
+            for _ in 0..16 {
+                let b = current.borrow();
+                if b.class != ClassId::Object || !matches!(b.data, ObjectData::None) {
+                    break;
+                }
+                if let Some(prop) = b.props().get(key) {
+                    match &prop.value {
+                        PropValue::Value(Value::Uninitialized) => break,
+                        PropValue::Value(v) => return Ok(v.clone()),
+                        PropValue::Accessor(a) => {
+                            let getter = a.get.clone();
+                            drop(b);
+                            return match getter {
+                                Some(g) => self.call(g, receiver.clone(), &[]),
+                                None => Ok(Value::Undefined),
+                            };
+                        }
+                    }
+                }
+                let Some(next) = b.proto().cloned() else {
+                    return Ok(Value::Undefined);
+                };
+                drop(b);
+                count_event!("prototype_step");
+                current = next;
+            }
+        }
         // Almost every read is an own data property of an ordinary object.
         // That answer is here, ahead of the checks for the objects that answer
         // for themselves and ahead of the walk up the prototype chain.
@@ -646,7 +685,10 @@ impl Context {
             }
             let next = current.borrow().proto().cloned();
             match next {
-                Some(p) => current = p,
+                Some(p) => {
+                    count_event!("prototype_step");
+                    current = p
+                }
                 None => return Ok(Value::Undefined),
             }
         }
@@ -745,6 +787,20 @@ impl Context {
         receiver: &Value,
         throw_on_failure: bool,
     ) -> JsResult<()> {
+        self.set_property_status(target, key, value, receiver, throw_on_failure)
+            .map(|_| ())
+    }
+
+    /// Reflect needs the ordinary rejection bit, separately from an exception
+    /// thrown by a setter, a conversion, or a proxy trap.
+    pub(crate) fn set_property_status(
+        &mut self,
+        target: &Value,
+        key: &PropKey,
+        value: Value,
+        receiver: &Value,
+        throw_on_failure: bool,
+    ) -> JsResult<bool> {
         // Almost every write replaces a value that is already there. When the
         // property is an ordinary writable one of this very object, that is a
         // store and nothing else -- no prototype walk, and no copy of the
@@ -753,7 +809,7 @@ impl Context {
             (Value::Object(o), Value::Object(r)) if Gc::ptr_eq(o, r) => {
                 match o.borrow_mut().set_own_value(key, value, &self.names.length) {
                     Some(unwritten) => unwritten,
-                    None => return Ok(()),
+                    None => return Ok(true),
                 }
             }
             _ => value,
@@ -776,19 +832,19 @@ impl Context {
                 if let Some(p) = proto {
                     if let Some(setter) = self.find_setter(&p, key)? {
                         self.call(setter, receiver.clone(), &[value])?;
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
                 if throw_on_failure {
                     return self.throw_type("cannot assign to a property of a primitive");
                 }
-                return Ok(());
+                return Ok(false);
             }
         };
 
         // A proxy intercepts the whole operation.
         if matches!(obj.borrow().data, ObjectData::Proxy(_)) {
-            return self.proxy_set(&obj, key, value, receiver, throw_on_failure);
+            return self.proxy_set_status(&obj, key, value, receiver, throw_on_failure);
         }
 
         // An index written to a typed array goes to the buffer, and one out of
@@ -804,21 +860,25 @@ impl Context {
             if !same_receiver {
                 let in_range = index.is_some_and(|i| i < self.typed_array_length(&obj));
                 if !in_range {
-                    return Ok(());
+                    return Ok(true);
                 }
+            } else {
+                // Past the end stands for a key that names no element: the value
+                // is still converted, because that is observable, and then
+                // dropped.
+                self.typed_array_set(&obj, index.unwrap_or(usize::MAX), &value)?;
+                return Ok(true);
             }
-            // Past the end stands for a key that names no element: the value
-            // is still converted, because that is observable, and then
-            // dropped.
-            self.typed_array_set(&obj, index.unwrap_or(usize::MAX), &value)?;
-            return Ok(());
         }
 
         // `length` on an array is not an ordinary property: assigning it
         // truncates. Handle it before the chain walk, which would otherwise see
         // the synthesised descriptor and write it into the property table.
         if let PropKey::Str(name) = key {
-            if obj.borrow().array().is_some() && name.eq_str("length") {
+            if obj.borrow().array().is_some()
+                && name.eq_str("length")
+                && matches!(receiver, Value::Object(r) if Gc::ptr_eq(r,&obj))
+            {
                 return self.set_array_length(&obj, value, throw_on_failure);
             }
         }
@@ -833,7 +893,7 @@ impl Context {
                         return match a.set {
                             Some(s) => {
                                 self.call(s, receiver.clone(), &[value])?;
-                                Ok(())
+                                Ok(true)
                             }
                             None => {
                                 if throw_on_failure {
@@ -842,7 +902,7 @@ impl Context {
                                         "cannot set property '{k}', which has only a getter"
                                     ))
                                 } else {
-                                    Ok(())
+                                    Ok(false)
                                 }
                             }
                         };
@@ -855,7 +915,7 @@ impl Context {
                                     "cannot assign to the read-only property '{k}'"
                                 ));
                             }
-                            return Ok(());
+                            return Ok(false);
                         }
                         // Found a writable data property: if it is the
                         // receiver's own, update it in place; otherwise the
@@ -868,7 +928,7 @@ impl Context {
                                 key.clone(),
                                 Property::data(value, prop.flags),
                             );
-                            return Ok(());
+                            return Ok(true);
                         }
                         break;
                     }
@@ -876,6 +936,23 @@ impl Context {
             }
             let next = current.borrow().proto().cloned();
             match next {
+                // Delegate to the prototype with the original receiver.
+                Some(p) if matches!(p.borrow().data, ObjectData::Proxy(_)) => {
+                    return self.proxy_set_status(&p, key, value, receiver, throw_on_failure);
+                }
+                // A typed-array prototype's [[Set]] consumes invalid integer
+                // keys even when the receiver is an ordinary object.
+                Some(p)
+                    if p.borrow().class.is_typed_array() && crate::value::is_element_key(key) =>
+                {
+                    return self.set_property_status(
+                        &Value::Object(p),
+                        key,
+                        value,
+                        receiver,
+                        throw_on_failure,
+                    );
+                }
                 Some(p) => current = p,
                 None => break,
             }
@@ -887,9 +964,26 @@ impl Context {
             if throw_on_failure {
                 return self.throw_type("cannot assign to a property of a primitive");
             }
-            return Ok(());
+            return Ok(false);
         };
         let target_obj = target_obj.clone();
+
+        if matches!(target_obj.borrow().data, ObjectData::Proxy(_)) {
+            let mut desc = crate::object::PropertyDescriptor {
+                value: Some(value),
+                ..Default::default()
+            };
+            if let Some(existing) = self.get_own_property(&target_obj, key)? {
+                if !existing.flags.writable() || matches!(existing.value, PropValue::Accessor(_)) {
+                    return self.reject(throw_on_failure, "cannot write receiver property");
+                }
+            } else {
+                desc.writable = Some(true);
+                desc.enumerable = Some(true);
+                desc.configurable = Some(true);
+            }
+            return self.define_property(&target_obj, key, desc, throw_on_failure);
+        }
 
         // An own property of the receiver is updated rather than re-created, so
         // a non-extensible receiver that already has the property still accepts
@@ -902,7 +996,7 @@ impl Context {
                         return self
                             .throw_type(&format!("cannot set property '{k}' on the receiver"));
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
                 PropValue::Value(_) if !existing.flags.writable() => {
                     if throw_on_failure {
@@ -910,7 +1004,7 @@ impl Context {
                         return self
                             .throw_type(&format!("cannot assign to the read-only property '{k}'"));
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
                 PropValue::Value(_) => {
                     self.define_own(
@@ -918,11 +1012,23 @@ impl Context {
                         key.clone(),
                         Property::data(value, existing.flags),
                     );
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }
 
+        if let PropKey::Index(i) = key {
+            let read_only = target_obj
+                .borrow()
+                .array()
+                .is_some_and(|a| *i >= a.length && !a.length_writable);
+            if read_only {
+                if throw_on_failure {
+                    return self.throw_type("cannot extend an array with read-only length");
+                }
+                return Ok(false);
+            }
+        }
         if !self.is_extensible(&target_obj)? {
             if throw_on_failure {
                 let k = self.key_text(key);
@@ -930,7 +1036,7 @@ impl Context {
                     "cannot add property '{k}' to a non-extensible object"
                 ));
             }
-            return Ok(());
+            return Ok(false);
         }
         self.define_own(
             &target_obj,
@@ -946,7 +1052,7 @@ impl Context {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Find a setter for `key` anywhere on the chain rooted at `obj`.
@@ -974,23 +1080,36 @@ impl Context {
         obj: &Gc<JsObject>,
         value: Value,
         throw_on_failure: bool,
-    ) -> JsResult<()> {
-        let n = self.to_number(&value)?;
-        let len = self.to_uint32(&value)?;
-        // `length` must be an exact unsigned 32-bit integer.
-        if (len as f64) != n {
+    ) -> JsResult<bool> {
+        let len = self.array_length_value(&value)?;
+        self.resize_array(obj, len, throw_on_failure)
+    }
+
+    fn array_length_value(&mut self, value: &Value) -> JsResult<u32> {
+        // These are distinct, observable coercions, in ArraySetLength order.
+        let len = self.to_uint32(value)?;
+        if len as f64 != self.to_number(value)? {
             return self.throw_range("invalid array length");
         }
+        Ok(len)
+    }
+
+    fn resize_array(
+        &mut self,
+        obj: &Gc<JsObject>,
+        len: u32,
+        throw_on_failure: bool,
+    ) -> JsResult<bool> {
         let mut o = obj.borrow_mut();
         let Some(arr) = o.array_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         if !arr.length_writable {
             drop(o);
             if throw_on_failure {
                 return self.throw_type("cannot assign to the read-only property 'length'");
             }
-            return Ok(());
+            return Ok(false);
         }
         arr.length = len;
         if arr.dense && (len as usize) < arr.elements.len() {
@@ -1028,12 +1147,12 @@ impl Context {
                             "cannot shorten the array past a non-configurable element",
                         );
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
                 obj.borrow_mut().props_mut().remove(&key);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// `[[DefineOwnProperty]]` with the validation the specification requires.
@@ -1049,8 +1168,7 @@ impl Context {
         throw_on_failure: bool,
     ) -> JsResult<bool> {
         if matches!(obj.borrow().data, ObjectData::Proxy(_)) {
-            let prop = desc.to_property(None);
-            return self.proxy_define(obj, key, prop);
+            return self.proxy_define_descriptor(obj, key, desc, throw_on_failure);
         }
         // Redefining a mapped argument writes the value through to the
         // parameter first; making it an accessor, or read-only, ends the
@@ -1112,19 +1230,62 @@ impl Context {
                 return Ok(true);
             }
         }
-        // `length` is not an ordinary property of an array.
-        if let PropKey::Str(name) = key {
-            if obj.borrow().array().is_some() && name.eq_str("length") {
-                if let Some(v) = desc.value.clone() {
-                    self.set_array_length(obj, v, throw_on_failure)?;
+        // The array length is a non-configurable data property. Coercion
+        // can change the receiver, so re-read the flags only afterwards.
+        match key {
+            PropKey::Str(name) if name.eq_str("length") && obj.borrow().array().is_some() => {
+                let next = desc
+                    .value
+                    .as_ref()
+                    .map(|v| self.array_length_value(v))
+                    .transpose()?;
+                let (len, writable) = {
+                    let o = obj.borrow();
+                    let a = o.array().expect("array receiver");
+                    (a.length, a.length_writable)
+                };
+                if desc.configurable == Some(true)
+                    || desc.enumerable == Some(true)
+                    || desc.get.is_some()
+                    || desc.set.is_some()
+                    || (!writable
+                        && (desc.writable == Some(true) || next.is_some_and(|n| n != len)))
+                {
+                    return self.reject(throw_on_failure, "invalid array length descriptor");
                 }
+                let ok = match next {
+                    Some(n) if n != len => self.resize_array(obj, n, false)?,
+                    _ => true,
+                };
+                // A blocked shrink still commits the requested write lock.
                 if desc.writable == Some(false) {
-                    if let Some(a) = obj.borrow_mut().array_mut() {
-                        a.length_writable = false;
-                    }
+                    obj.borrow_mut()
+                        .array_mut()
+                        .expect("array receiver")
+                        .length_writable = false;
                 }
-                return Ok(true);
+                return if ok {
+                    Ok(true)
+                } else {
+                    self.reject(
+                        throw_on_failure,
+                        "cannot shorten the array past a non-configurable element",
+                    )
+                };
             }
+            PropKey::Index(i)
+                if *i != u32::MAX
+                    && obj
+                        .borrow()
+                        .array()
+                        .is_some_and(|a| *i >= a.length && !a.length_writable) =>
+            {
+                return self.reject(
+                    throw_on_failure,
+                    "cannot extend an array with read-only length",
+                );
+            }
+            _ => {}
         }
 
         let current = self.get_own_property(obj, key)?;
@@ -1151,6 +1312,15 @@ impl Context {
                 && (becoming_accessor || desc.value.is_some() || desc.writable.is_some())
             {
                 return self.reject(throw_on_failure, "the property is not configurable");
+            }
+            if let PropValue::Accessor(old) = &current.value {
+                for (requested, existing) in [(&desc.get, &old.get), (&desc.set, &old.set)] {
+                    if requested.as_ref().is_some_and(|v| {
+                        !Value::same_value(v, existing.as_ref().unwrap_or(&Value::Undefined))
+                    }) {
+                        return self.reject(throw_on_failure, "the accessor is not configurable");
+                    }
+                }
             }
             if !current.is_accessor() && !current.flags.writable() {
                 if desc.writable == Some(true) {
@@ -1186,6 +1356,16 @@ impl Context {
         if matches!(obj.borrow().data, ObjectData::Proxy(_)) {
             return self.proxy_delete(obj, key, throw_on_failure);
         }
+        // An integer-indexed exotic can grow while a sort comparator is running.
+        // Query the live view at deletion, not the length captured by the caller.
+        if obj.borrow().class.is_typed_array() && crate::value::is_element_key(key) {
+            let present =
+                matches!(key,PropKey::Index(i) if (*i as usize)<self.typed_array_length(obj));
+            if present && throw_on_failure {
+                return self.throw_type("cannot delete a typed array element");
+            }
+            return Ok(!present);
+        }
         // Deleting a mapped argument ends the sharing: the parameter keeps
         // its value, and the property goes as any other would.
         if obj.borrow().mapped_cell(key).is_some() {
@@ -1218,7 +1398,9 @@ impl Context {
                 }
             }
         }
-        let existing = obj.borrow().props().get(key).cloned();
+        // Include virtual own properties such as the non-configurable
+        // array length and boxed string indices.
+        let existing = obj.borrow().get_own(key);
         match existing {
             None => Ok(true),
             Some(p) if p.flags.configurable() => {
@@ -1273,10 +1455,25 @@ impl Context {
             return Ok(Value::number(x + y));
         }
 
+        if let (Value::Str(s), Value::Int(n)) | (Value::Int(n), Value::Str(s)) = (a, b) {
+            if s.len() <= 32 {
+                return Ok(Value::Str(self.join_integer(s, *n, a.is_string())));
+            }
+        }
+
         let pa = self.to_primitive(a, Hint::Default)?;
         let pb = self.to_primitive(b, Hint::Default)?;
 
         if pa.is_string() || pb.is_string() {
+            if let (Value::Str(s), Value::Int(n)) | (Value::Int(n), Value::Str(s)) = (&pa, &pb) {
+                if pa.is_string() && s.len() <= 32 && (0..64).contains(n) {
+                    return Ok(Value::Str(self.decimal_name(s, *n)));
+                }
+                return match JsString::concat_integer(s, *n, pa.is_string()) {
+                    Some(v) => Ok(Value::Str(v)),
+                    None => self.throw_range("the concatenated string is too long"),
+                };
+            }
             let sa = self.to_js_string(&pa)?;
             let sb = self.to_js_string(&pb)?;
             if sa.len() + sb.len() > crate::string::MAX_LENGTH {
@@ -1477,6 +1674,12 @@ impl Context {
             (Value::BigInt(x), Value::BigInt(y)) => {
                 return Ok(Some(BigInt::compare(x, y)));
             }
+            (Value::BigInt(x), Value::Str(y)) => {
+                return Ok(string_integer(y).map(|v| BigInt::compare(x, &v)))
+            }
+            (Value::Str(x), Value::BigInt(y)) => {
+                return Ok(string_integer(x).map(|v| BigInt::compare(&v, y)))
+            }
             (Value::BigInt(x), _) => {
                 let y = self.to_number(&pb)?;
                 return Ok(compare_bigint_f64(x, y));
@@ -1522,14 +1725,10 @@ impl Context {
             }
 
             // BigInt and string.
-            (BigInt(x), Str(s)) | (Str(s), BigInt(x)) => {
-                let text = s.to_string_lossy();
-                let trimmed = text.trim();
-                Ok(match parse_bigint_literal(trimmed) {
-                    Some(y) => **x == y,
-                    None => false,
-                })
-            }
+            (BigInt(x), Str(s)) | (Str(s), BigInt(x)) => Ok(match string_integer(s) {
+                Some(y) => **x == y,
+                None => false,
+            }),
 
             // BigInt and number: exact.
             (BigInt(x), Int(_) | Float(_)) => {
@@ -1608,12 +1807,15 @@ impl Context {
         let Value::Object(proto) = proto else {
             return self.throw_type("the 'prototype' of the right operand is not an object");
         };
-        let mut current = obj.borrow().proto().cloned();
+        let mut current = self.get_prototype_of(obj)?;
         while let Some(p) = current {
             if Gc::ptr_eq(&p, &proto) {
                 return Ok(true);
             }
-            current = p.borrow().proto().cloned();
+            if matches!(p.borrow().data, ObjectData::Proxy(_)) && !self.tick() {
+                return Err(self.instruction_limit());
+            }
+            current = self.get_prototype_of(&p)?;
         }
         Ok(false)
     }
@@ -1688,6 +1890,18 @@ pub fn string_to_number(s: &JsStr) -> f64 {
         // Trailing characters make the whole string invalid.
         Some(scanned) if scanned.len == trimmed.len() && !scanned.bigint => scanned.value,
         _ => f64::NAN,
+    }
+}
+
+fn string_integer(text: &JsStr) -> Option<BigInt> {
+    let s = text.to_string_lossy();
+    let trimmed = s.trim_matches(|c: char| {
+        crate::unicode::is_white_space(c as u32) || crate::unicode::is_line_terminator(c as u32)
+    });
+    if trimmed.is_empty() {
+        Some(BigInt::zero())
+    } else {
+        parse_bigint_literal(trimmed)
     }
 }
 

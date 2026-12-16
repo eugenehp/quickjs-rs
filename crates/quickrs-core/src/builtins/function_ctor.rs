@@ -114,7 +114,10 @@ fn function_constructor(
         params.join(",")
     );
     let _ = PLAIN;
-    ctx.eval(&source)
+    match ctx.eval(&source)? {
+        Value::Object(function) => ctx.finish_fresh_constructor(function),
+        other => Ok(other),
+    }
 }
 
 /// The DOM error names and their legacy numeric codes, in code order. A gap is

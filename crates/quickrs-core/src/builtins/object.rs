@@ -131,12 +131,12 @@ fn is_prototype_of(
         return Ok(Value::Bool(false));
     };
     let me = ctx.to_object(this)?;
-    let mut current = target.borrow().proto().cloned();
+    let mut current = ctx.get_prototype_of(&target)?;
     while let Some(p) = current {
         if crate::gc::Gc::ptr_eq(&p, &me) {
             return Ok(Value::Bool(true));
         }
-        current = p.borrow().proto().cloned();
+        current = ctx.get_prototype_of(&p)?;
     }
     Ok(Value::Bool(false))
 }
@@ -261,7 +261,7 @@ pub fn install_constructor(ctx: &mut Context) {
 }
 
 // Magic values selecting between related built-ins.
-const KEYS: i32 = 0;
+pub(crate) const KEYS: i32 = 0;
 const VALUES: i32 = 1;
 const ENTRIES: i32 = 2;
 const NAMES: i32 = 0;
@@ -276,6 +276,10 @@ fn object_constructor(
     args: &[Value],
     _magic: i32,
 ) -> JsResult<Value> {
+    if ctx.is_constructing() && !Value::same_value(ctx.new_target(), ctx.callee()) {
+        let fresh = ctx.new_object();
+        return ctx.finish_fresh_constructor(fresh);
+    }
     match args.first() {
         None | Some(Value::Undefined) | Some(Value::Null) => Ok(Value::Object(ctx.new_object())),
         Some(v) => Ok(Value::Object(ctx.to_object(v)?)),
@@ -284,9 +288,46 @@ fn object_constructor(
 
 /// `Object.keys`, `Object.values` and `Object.entries`, which differ only in
 /// what they collect.
-fn keys(ctx: &mut Context, _this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+pub(crate) fn keys(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
     let target = args.first().cloned().unwrap_or(Value::Undefined);
     let obj = ctx.to_object(&target)?;
+    // Plain string data properties already have enumeration order. Preflight
+    // before creating pairs, since getters can mutate all following entries.
+    {
+        let o = obj.borrow();
+        if o.class == crate::object::ClassId::Object
+            && matches!(o.data, crate::object::ObjectData::None)
+            && o.props().iter().all(|(k, p)| {
+                !matches!(k, PropKey::Index(_))
+                    && (magic == KEYS
+                        || k.is_symbol()
+                        || !p.flags.enumerable()
+                        || matches!(&p.value, PropValue::Value(v) if !v.is_uninitialized()))
+            })
+        {
+            let mut out = Vec::with_capacity(o.props().len());
+            for (key, prop) in o.props().iter() {
+                if key.is_symbol() || !prop.flags.enumerable() {
+                    continue;
+                }
+                if magic == KEYS {
+                    out.push(key.to_value());
+                } else if let PropValue::Value(value) = &prop.value {
+                    out.push(if magic == VALUES {
+                        value.clone()
+                    } else {
+                        Value::Object(ctx.new_array_from(vec![key.to_value(), value.clone()]))
+                    });
+                }
+            }
+            return Ok(Value::Object(ctx.new_array_from(out)));
+        }
+    }
     let own = ctx.own_property_keys(&obj)?;
     let mut out = Vec::new();
     for k in own {
@@ -314,7 +355,12 @@ fn keys(ctx: &mut Context, _this: &Value, args: &[Value], magic: i32) -> JsResul
 }
 
 /// `Object.assign`.
-fn assign(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn assign(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     let target = args.first().cloned().unwrap_or(Value::Undefined);
     let to = ctx.to_object(&target)?;
     // `Object.assign` writes rather than defines: a setter on the target runs,
@@ -326,14 +372,34 @@ fn assign(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsRe
             continue;
         }
         let from = ctx.to_object(source)?;
-        for key in ctx.own_property_keys(&from)? {
-            let enumerable = ctx
-                .get_own_property(&from, &key)?
-                .is_some_and(|p| p.flags.enumerable());
-            if !enumerable {
+        let keys = ctx.own_property_keys(&from)?;
+        if (2..=64).contains(&keys.len()) {
+            let mut dst = to.borrow_mut();
+            if dst.class == crate::object::ClassId::Object && dst.props().is_empty() {
+                dst.reserve_properties(keys.len().next_power_of_two());
+            }
+        }
+        for key in keys {
+            // Only the keys are snapshotted. Earlier getters and target setters
+            // may replace a descriptor before we reach it.
+            let Some(prop) = ctx.get_own_property(&from, &key)? else {
+                continue;
+            };
+            if !prop.flags.enumerable() {
                 continue;
             }
-            let v = ctx.get_object_property(&from, &key, source)?;
+            let v = match prop.value {
+                crate::object::PropValue::Value(value)
+                    if !value.is_uninitialized() && {
+                        let o = from.borrow();
+                        o.class == crate::object::ClassId::Object
+                            && matches!(o.data, crate::object::ObjectData::None)
+                    } =>
+                {
+                    value
+                }
+                _ => ctx.get_object_property(&from, &key, source)?,
+            };
             ctx.set_property(&to_value, &key, v, true)?;
         }
     }
@@ -341,7 +407,12 @@ fn assign(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsRe
 }
 
 /// `Object.create`.
-fn create(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn create(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     let proto = match args.first() {
         Some(Value::Object(o)) => Some(o.clone()),
         Some(Value::Null) => None,
@@ -703,7 +774,7 @@ fn get_prototype_of(
 }
 
 /// `Object.setPrototypeOf`.
-fn set_prototype_of(
+pub(crate) fn set_prototype_of(
     ctx: &mut Context,
     _this: &Value,
     args: &[Value],
@@ -719,20 +790,9 @@ fn set_prototype_of(
         _ => return ctx.throw_type("the prototype must be an object or null"),
     };
     if let Value::Object(o) = &target {
-        // A cycle in the prototype chain would make every lookup diverge.
-        if let Some(p) = &proto {
-            let mut cur = Some(p.clone());
-            while let Some(c) = cur {
-                if Gc::ptr_eq(&c, o) {
-                    return ctx.throw_type("cyclic prototype chain");
-                }
-                cur = c.borrow().proto().cloned();
-            }
+        if !ctx.set_prototype_of(o, proto)? {
+            return ctx.throw_type("cannot set prototype");
         }
-        if !o.borrow().is_extensible() {
-            return ctx.throw_type("cannot change the prototype of a non-extensible object");
-        }
-        o.borrow_mut().set_proto(proto);
     }
     Ok(target)
 }
@@ -746,6 +806,11 @@ fn freeze(ctx: &mut Context, _this: &Value, args: &[Value], magic: i32) -> JsRes
     };
     // Spill dense elements so their attributes can be changed individually.
     spill_dense(ctx, obj);
+    if magic == FREEZE {
+        if let Some(a) = obj.borrow_mut().array_mut() {
+            a.length_writable = false;
+        }
+    }
     obj.borrow_mut().prevent_extensions();
     let names = crate::object::OwnKeyNames {
         length: ctx.names.length.clone(),
@@ -847,13 +912,69 @@ fn is_extensible(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) 
 /// `Object.fromEntries`.
 fn from_entries(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
     let iterable = args.first().cloned().unwrap_or(Value::Undefined);
-    let entries = ctx.iterate_to_vec(&iterable)?;
+    use crate::builtins::iterator;
     let out = ctx.new_object();
-    for entry in entries {
-        let k = ctx.get_property(&entry, &PropKey::Index(0))?;
-        let v = ctx.get_property(&entry, &PropKey::Index(1))?;
-        let key = ctx.to_property_key(&k)?;
-        ctx.define_own(&out, key, Property::data(v, PropFlags::C_W_E));
+    // Plain dense pairs with primitive keys cannot run JS between steps.
+    // Validate all pairs before using the borrow-only traversal.
+    if let Value::Object(source) = &iterable {
+        let src = source.borrow();
+        if let Some(rows) = src
+            .array()
+            .filter(|a| a.dense && a.elements.len() == a.length as usize)
+        {
+            if rows.elements.len() < 256
+                && crate::builtins::array::standard_iteration(ctx, &src)
+                && rows.elements.iter().all(|entry| {
+                    let Some(pair) = entry.as_object() else {
+                        return false;
+                    };
+                    pair.borrow().array().is_some_and(|a| {
+                        a.dense && a.elements.len() >= 2 && !a.elements[0].is_object()
+                    })
+                })
+            {
+                out.borrow_mut().reserve_properties(rows.elements.len());
+                for entry in &rows.elements {
+                    let pair = entry.as_object().unwrap().borrow();
+                    let items = &pair.array().unwrap().elements;
+                    let key = ctx.to_property_key(&items[0])?;
+                    ctx.define_own(
+                        &out,
+                        key,
+                        Property::data(items[1].clone(), PropFlags::C_W_E),
+                    );
+                }
+                return Ok(Value::Object(out));
+            }
+        }
+    }
+    let symbol = ctx
+        .well_known
+        .get(crate::names::WellKnownSymbol::Iterator)
+        .clone();
+    let method = ctx.get_property(&iterable, &PropKey::Sym(symbol))?;
+    let it = ctx.call(method, iterable, &[])?;
+    if !it.is_object() {
+        return ctx.throw_type("iterator must be an object");
+    }
+    let record = iterator::get_iterator_direct(ctx, it)?;
+    while let Some(entry) = iterator::step(ctx, &record)? {
+        // Only an abrupt completion while processing a yielded entry closes
+        // the iterator. An exception raised by next() itself does not.
+        let result = (|| {
+            if !entry.is_object() {
+                return ctx.throw_type("iterator value must be an entry object");
+            }
+            let k = ctx.get_property(&entry, &PropKey::Index(0))?;
+            let v = ctx.get_property(&entry, &PropKey::Index(1))?;
+            let key = ctx.to_property_key(&k)?;
+            ctx.define_own(&out, key, Property::data(v, PropFlags::C_W_E));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            iterator::close(ctx, &record.iterator, true)?;
+            return Err(e);
+        }
     }
     Ok(Value::Object(out))
 }

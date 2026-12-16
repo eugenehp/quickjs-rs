@@ -16,7 +16,7 @@
 //! cycle and gets torn down.
 
 use crate::sys::prelude::*;
-use crate::sys::{lock, HashSet, Lock, Ptr, SlotBool, SlotU8, SlotUsize, WeakPtr};
+use crate::sys::{lock, Lock, Ptr, SlotBool, SlotU8, SlotUsize, WeakPtr};
 use core::fmt;
 use core::ops::Deref;
 
@@ -48,16 +48,19 @@ pub struct GcCell<T: Trace + ?Sized> {
 impl<T: Trace + ?Sized> GcCell<T> {
     #[inline]
     pub fn borrow(&self) -> lock::ReadGuard<'_, T> {
+        count_event!("borrow");
         self.value.borrow()
     }
 
     #[inline]
     pub fn borrow_mut(&self) -> lock::WriteGuard<'_, T> {
+        count_event!("borrow_mut");
         self.value.borrow_mut()
     }
 
     #[inline]
     pub fn try_borrow(&self) -> Result<lock::ReadGuard<'_, T>, lock::BorrowError> {
+        count_event!("borrow_try");
         self.value.try_borrow()
     }
 
@@ -123,6 +126,12 @@ impl<T: Trace + ?Sized> Gc<T> {
         Ptr::strong_count(&self.ptr)
     }
 
+    /// The collector is the only permitted weak observer. A retained
+    /// weak handle must never be allowed to observe a future activation.
+    pub(crate) fn private_to_frame(&self) -> bool {
+        Ptr::weak_count(&self.ptr) == 1 && Ptr::strong_count(&self.ptr) == 1
+    }
+
     /// Give up this handle as a raw pointer that still owns its reference.
     ///
     /// For an embedder that has to hold a reference somewhere the compiler
@@ -173,6 +182,7 @@ impl<T: Trace + ?Sized> Gc<T> {
 impl<T: Trace + ?Sized> Clone for Gc<T> {
     #[inline]
     fn clone(&self) -> Self {
+        count_event!("gc_clone");
         Gc {
             ptr: Ptr::clone(&self.ptr),
         }
@@ -379,16 +389,23 @@ pub struct GcHeap {
     /// box here would be a second allocation for every object the engine
     /// makes, and a third for every object every collection walks.
     cells: Lock<Vec<WeakGc<dyn Trace>>>,
+    // Empty outside a scan. The backing store is bounded, never a root.
+    scan_storage: Lock<Vec<Snapshot>>,
     /// Allocations since the last collection.
     alloc_count: SlotUsize,
+    retired: SlotUsize,
+    completed: SlotUsize,
     /// Collect once this many allocations have accumulated.
     threshold: SlotUsize,
+    skipped: SlotUsize,
     enabled: SlotBool,
     /// Re-entrancy guard: the collector must not run inside itself.
     collecting: SlotBool,
 }
 
-const INITIAL_THRESHOLD: usize = 4096;
+// Keep the amount of weak storage released at a time small. Four
+// such batches still give the original 4096 allocation cycle interval.
+const INITIAL_THRESHOLD: usize = 1024;
 
 impl Default for GcHeap {
     fn default() -> Self {
@@ -400,8 +417,12 @@ impl GcHeap {
     pub fn new() -> Self {
         GcHeap {
             cells: Lock::new(Vec::new()),
+            scan_storage: Lock::new(Vec::new()),
             alloc_count: SlotUsize::new(0),
+            retired: SlotUsize::new(0),
+            completed: SlotUsize::new(0),
             threshold: SlotUsize::new(INITIAL_THRESHOLD),
+            skipped: SlotUsize::new(0),
             enabled: SlotBool::new(true),
             collecting: SlotBool::new(false),
         }
@@ -409,12 +430,48 @@ impl GcHeap {
 
     /// Allocate `value` and enrol it in the cycle collector.
     pub fn alloc<T: Trace + 'static>(&self, value: T) -> Gc<T> {
+        count_event!("gc_alloc");
         let gc = Gc::new(value);
         let known: WeakPtr<GcCell<T>> = Ptr::downgrade(&gc.ptr);
         let forgotten: WeakPtr<GcCell<dyn Trace>> = known;
-        self.cells.borrow_mut().push(WeakGc { ptr: forgotten });
-        self.alloc_count.set(self.alloc_count.get() + 1);
+        let mut cells = self.cells.borrow_mut();
+        // A hint only. Pruning can move the registry slot and collection
+        // reuses scratch for its own pinned table.
+        gc.ptr.scratch.set(cells.len());
+        cells.push(WeakGc { ptr: forgotten });
+        let n = self.alloc_count.get() + 1;
+        self.alloc_count.set(n);
+        // Amortize freeing expired weak handles across allocations. Look
+        // behind the active frame, never touching the survivor prefix.
+        // The collection threshold and the maximum cycle delay are unchanged.
+        if n & 31 == 0 && n - self.retired.get() >= 96 {
+            let end = cells.len() - 64;
+            let before = cells.len();
+            for i in (end - 32..end).rev() {
+                if !cells[i].is_alive() {
+                    if cells.len() == before {
+                        gc.ptr.scratch.set(i);
+                    }
+                    cells.swap_remove(i);
+                }
+            }
+            self.retired.set(self.retired.get() + before - cells.len());
+        }
         gc
+    }
+
+    /// One strong owner and exactly one weak owner, proved to be this
+    /// registry. A lone external weak handle or a stale slot is a miss.
+    #[inline]
+    pub(crate) fn owns_unique<T: Trace>(&self, cell: &Gc<T>) -> bool {
+        cell.private_to_frame()
+            && !cell.is_dead()
+            && !self.collecting.get()
+            && self
+                .cells
+                .borrow()
+                .get(cell.ptr.scratch.get())
+                .is_some_and(|weak| weak.addr() == cell.addr())
     }
 
     /// Number of registered cells that are still alive.
@@ -437,84 +494,126 @@ impl GcHeap {
             && self.alloc_count.get() >= self.threshold.get()
     }
 
+    /// Discard dead weak handles without tracing the whole graph when
+    /// reference counting reclaimed most allocations. Bound cycle deferral.
+    pub(crate) fn collect_automatic(&self) {
+        if self.skipped.get() == 3 {
+            self.collect();
+            return;
+        }
+        // Only newly registered weak entries contribute to this heuristic.
+        // Keep the survivor prefix untouched until the next full collection.
+        let removed = {
+            let mut cells = self.cells.borrow_mut();
+            let before = cells.len();
+            let start = before.saturating_sub(self.alloc_count.get() - self.retired.get());
+            for i in (start..before).rev() {
+                if !cells[i].is_alive() {
+                    cells.swap_remove(i);
+                }
+            }
+            self.retired.get() + before - cells.len()
+        };
+        if removed >= self.alloc_count.get() - self.alloc_count.get() / 4 {
+            self.skipped.set(self.skipped.get() + 1);
+            self.alloc_count.set(0);
+            self.retired.set(0);
+        } else {
+            self.collect();
+        }
+    }
+
     /// Run a full cycle collection. Returns the number of cells torn down.
     pub fn collect(&self) -> usize {
+        count_event!("collections");
         if self.collecting.get() {
             return 0;
         }
         self.collecting.set(true);
+        self.skipped.set(0);
         let freed = self.collect_inner();
+        self.completed.set(self.completed.get().wrapping_add(1));
         self.collecting.set(false);
         freed
+    }
+
+    /// Full cycle scans completed, excluding cheap weak-slot pruning.
+    pub fn collection_count(&self) -> usize {
+        self.completed.get()
     }
 
     fn collect_inner(&self) -> usize {
         // Snapshot the live set. Dropping cells during the walk would invalidate
         // the registry, so we hold strong handles for the duration.
-        let live: Vec<Gc<dyn Trace>> = {
-            let cells = self.cells.borrow();
-            cells.iter().filter_map(|e| e.upgrade()).collect()
+        let mut live: Vec<Snapshot> = {
+            let mut cells = self.cells.borrow_mut();
+            let mut snapshot = core::mem::take(&mut *self.scan_storage.borrow_mut());
+            snapshot.reserve_exact(cells.len());
+            cells.retain(|e| {
+                if let Some(cell) = e.upgrade() {
+                    // The upgraded handle is the only extra strong reference.
+                    let refs = core::cell::Cell::new(cell.gc_strong_count().saturating_sub(1));
+                    cell.gc_set_scratch(snapshot.len());
+                    cell.gc_set_color(Color::Gray as u8);
+                    snapshot.push(Snapshot { cell, refs });
+                    true
+                } else {
+                    false
+                }
+            });
+            snapshot
         };
 
-        // The snapshot itself adds one reference per cell; discount it.
-        const SNAPSHOT_REF: usize = 1;
-
-        // Phase 1 -- seed each cell's scratch count with its true refcount.
-        for cell in &live {
-            cell.gc_set_scratch(cell.gc_strong_count().saturating_sub(SNAPSHOT_REF));
-            cell.gc_set_color(Color::Gray as u8);
+        // Subtract internal edges. The pinned table doubles as a membership
+        // index and the mark stack holds slots, never extra strong handles.
+        let mut decrementer = DecRefTracer(&live);
+        for entry in &live {
+            entry.cell.gc_trace(&mut decrementer);
         }
-
-        // Phase 2 -- subtract references that originate inside the object graph.
-        // Whatever is left is held from outside it (globals, the VM stack, Rust
-        // locals), i.e. a root.
-        let index: HashSet<usize> = live.iter().map(|c| c.gc_addr()).collect();
-        let mut decrementer = DecRefTracer { index: &index };
-        for cell in &live {
-            cell.gc_trace(&mut decrementer);
-        }
-
-        // Phase 3 -- everything with a surviving reference is a root; mark the
-        // transitive closure black.
-        let mut work: Vec<Gc<dyn Trace>> = Vec::new();
-        for cell in &live {
-            if cell.gc_scratch() > 0 && cell.gc_color() != Color::Black as u8 {
-                cell.gc_set_color(Color::Black as u8);
-                work.push(cell.clone());
+        let mut marker = MarkTracer {
+            live: &live,
+            head: usize::MAX,
+        };
+        for (slot, entry) in live.iter().enumerate() {
+            if entry.refs.get() != 0 {
+                entry.cell.gc_set_color(Color::Black as u8);
+                marker.push(slot);
             }
         }
-        while let Some(cell) = work.pop() {
-            let mut marker = MarkTracer { work: &mut work };
-            cell.gc_trace(&mut marker);
+        while let Some(slot) = marker.pop() {
+            live[slot].cell.gc_trace(&mut marker);
         }
 
         // Phase 4 -- anything still gray is unreachable and part of a cycle.
-        let garbage: Vec<&Gc<dyn Trace>> = live
-            .iter()
-            .filter(|c| c.gc_color() == Color::Gray as u8)
-            .collect();
-        let freed = garbage.len();
-
-        // Tear down in two steps so that a cell's `clear` can still safely
-        // observe (but not resurrect) its cycle peers.
-        for cell in &garbage {
-            cell.gc_set_color(Color::Removed as u8);
+        // Every cell remains pinned by the snapshot. Mark all peers before
+        // invoking clear; avoid a second allocation even for cycle-heavy heaps.
+        let mut freed = 0;
+        for Snapshot { cell, .. } in &live {
+            if cell.gc_color() == Color::Gray as u8 {
+                cell.gc_set_color(Color::Removed as u8);
+                freed += 1;
+            }
         }
-        for cell in &garbage {
-            cell.gc_clear();
+        if freed != 0 {
+            for Snapshot { cell, .. } in &live {
+                if cell.gc_color() == Color::Removed as u8 {
+                    cell.gc_clear();
+                }
+            }
         }
-
-        // Reset survivors for the next round.
-        for cell in &live {
+        for Snapshot { cell, .. } in &live {
             if cell.gc_color() != Color::Removed as u8 {
                 cell.gc_set_color(Color::White as u8);
             }
         }
-
-        drop(live);
-
+        live.clear();
+        // Never hold either lock while dropping the last strong handle.
+        if live.capacity() <= 4096 {
+            *self.scan_storage.borrow_mut() = live;
+        }
         self.prune();
         self.alloc_count.set(0);
+        self.retired.set(0);
         // Grow the threshold with the surviving heap so collection stays
         // proportional to live data rather than to total allocations.
         let live_now = self.cells.borrow().len();
@@ -530,31 +629,57 @@ impl GcHeap {
     }
 }
 
-/// Phase 2 visitor: one decrement per internal reference.
-struct DecRefTracer<'a> {
-    index: &'a HashSet<usize>,
+struct Snapshot {
+    cell: Gc<dyn Trace>,
+    refs: core::cell::Cell<usize>,
 }
 
-impl<'a> Tracer for DecRefTracer<'a> {
+// A stale index, another heap's cell or a fresh allocation can alias a
+// slot number. Only the identical pinned allocation may use that slot.
+fn snapshot_index(live: &[Snapshot], cell: &dyn AnyGc) -> Option<usize> {
+    let i = cell.gc_scratch();
+    (live.get(i)?.cell.gc_addr() == cell.gc_addr()).then_some(i)
+}
+
+struct DecRefTracer<'a>(&'a [Snapshot]);
+
+impl Tracer for DecRefTracer<'_> {
     fn visit(&mut self, cell: &dyn AnyGc) {
-        // Only cells in the snapshot participate; anything else was allocated
-        // after the snapshot and is by definition rooted.
-        if self.index.contains(&cell.gc_addr()) {
-            cell.gc_set_scratch(cell.gc_scratch().saturating_sub(1));
+        if let Some(i) = snapshot_index(self.0, cell) {
+            let refs = &self.0[i].refs;
+            refs.set(refs.get().saturating_sub(1));
         }
     }
 }
 
-/// Phase 3 visitor: paint reachable cells black.
 struct MarkTracer<'a> {
-    work: &'a mut Vec<Gc<dyn Trace>>,
+    live: &'a [Snapshot],
+    head: usize,
 }
 
-impl<'a> Tracer for MarkTracer<'a> {
+impl MarkTracer<'_> {
+    // The external count is no longer needed after choosing roots.
+    // Every blackened slot is pushed once, so it can hold the prior head
+    // without allocating a second work vector on the triggering frame.
+    fn push(&mut self, slot: usize) {
+        self.live[slot].refs.set(self.head);
+        self.head = slot;
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        let slot = self.head;
+        self.head = self.live.get(slot)?.refs.get();
+        Some(slot)
+    }
+}
+
+impl Tracer for MarkTracer<'_> {
     fn visit(&mut self, cell: &dyn AnyGc) {
-        if cell.gc_color() != Color::Black as u8 {
-            cell.gc_set_color(Color::Black as u8);
-            self.work.push(cell.gc_erased());
+        if cell.gc_color() == Color::Gray as u8 {
+            if let Some(i) = snapshot_index(self.live, cell) {
+                cell.gc_set_color(Color::Black as u8);
+                self.push(i);
+            }
         }
     }
 }
@@ -590,6 +715,49 @@ mod tests {
             links: Vec::new(),
             dropped: dropped.clone(),
         })
+    }
+
+    #[test]
+    fn recycling_checks_the_actual_weak_owner() {
+        let heap = GcHeap::new();
+        let other = GcHeap::new();
+        let tally = Ptr::new(StdCell::new(0));
+        let a = node(&heap, &tally);
+        let b = node(&other, &tally);
+        assert!(heap.owns_unique(&a));
+        assert!(!heap.owns_unique(&b));
+        let link = a.downgrade();
+        assert!(!heap.owns_unique(&a));
+        drop(link);
+        let plain = Gc::new(Node {
+            links: Vec::new(),
+            dropped: tally,
+        });
+        let external = plain.downgrade();
+        assert!(!heap.owns_unique(&plain));
+        assert!(external.upgrade().is_some());
+    }
+
+    #[test]
+    fn snapshot_slots_are_heap_local() {
+        let a = GcHeap::new();
+        let b = GcHeap::new();
+        let count = Ptr::new(StdCell::new(0));
+        let local = node(&a, &count);
+        let foreign = node(&b, &count);
+        local
+            .borrow_mut()
+            .links
+            .extend([local.clone(), foreign.clone()]);
+        foreign.borrow_mut().links.push(foreign.clone());
+        drop(foreign);
+        assert_eq!(b.collect(), 0);
+        assert_eq!(a.collect(), 0);
+        assert_eq!(count.get(), 0);
+        drop(local);
+        assert_eq!(a.collect(), 1);
+        assert_eq!(b.collect(), 1);
+        assert_eq!(a.collection_count(), 2);
     }
 
     #[test]
@@ -700,6 +868,23 @@ mod tests {
             2,
             "both decrements land, so neither looks externally rooted"
         );
+    }
+
+    #[test]
+    fn automatic_pruning_does_not_defer_cycles_indefinitely() {
+        let heap = GcHeap::new();
+        let dropped = Ptr::new(StdCell::new(0));
+        let cycle = node(&heap, &dropped);
+        cycle.borrow_mut().links.push(cycle.clone());
+        drop(cycle);
+        for _ in 0..4 {
+            for _ in 0..4096 {
+                drop(node(&heap, &dropped));
+            }
+            assert!(heap.should_collect());
+            heap.collect_automatic();
+        }
+        assert_eq!(heap.live_count(), 0);
     }
 
     #[test]

@@ -53,6 +53,68 @@ pub enum ExportSource {
     Star { specifier: JsStr },
 }
 
+/// In-memory compiled code. Hosts own cache lifetime and invalidation.
+/// Unlike a registered module, it never stores live JS bindings or a namespace.
+#[derive(Clone)]
+pub struct PreparedModule {
+    specifier: JsStr,
+    body: Ptr<FunctionBytecode>,
+    bindings: Vec<(JsStr, BindingSource)>,
+    exports: Vec<(JsStr, ExportSource)>,
+    requests: Vec<JsStr>,
+}
+
+/// Bounded, in-memory LRU for trusted host use. Use one cache per context.
+/// The byte limit counts UTF-8 keys and source, not total heap usage.
+/// Entries never contain evaluated module cells. Discard on policy changes.
+pub struct ModuleCache {
+    entries: Vec<(String, String, PreparedModule)>,
+    capacity: usize,
+    max_bytes: usize,
+    bytes: usize,
+}
+impl ModuleCache {
+    pub fn new(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity,
+            max_bytes,
+            bytes: 0,
+        }
+    }
+    /// Returns a fresh, unlinked instance and whether compilation was avoided.
+    pub fn load(
+        &mut self,
+        ctx: &mut Context,
+        name: &str,
+        source: &str,
+    ) -> JsResult<(Gc<JsObject>, bool)> {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(n, s, _)| n == name && s == source)
+        {
+            let entry = self.entries.remove(index);
+            let module = ctx.instantiate_module(&entry.2);
+            self.entries.push(entry);
+            return Ok((module, true));
+        }
+        let size = name.len().saturating_add(source.len());
+        if self.capacity == 0 || size > self.max_bytes {
+            return Ok((ctx.compile_module(name, source)?, false));
+        }
+        let code = ctx.prepare_module(name, source)?;
+        while self.entries.len() >= self.capacity || self.bytes > self.max_bytes - size {
+            let (n, s, _) = self.entries.remove(0);
+            self.bytes -= n.len() + s.len();
+        }
+        let module = ctx.instantiate_module(&code);
+        self.bytes += size;
+        self.entries.push((name.into(), source.into(), code));
+        Ok((module, false))
+    }
+}
+
 pub struct ModuleData {
     pub specifier: JsStr,
     pub body: Ptr<FunctionBytecode>,
@@ -104,6 +166,10 @@ impl Trace for ModuleData {
 fn empty_body() -> FunctionBytecode {
     FunctionBytecode {
         name: None,
+        register_spans: false,
+        register_code: Default::default(),
+        number_loops: Vec::new(),
+        numeric_stores: Vec::new(),
         code: vec![crate::bytecode::Instr::ReturnUndefined],
         lines: vec![0],
         offsets: vec![0],
@@ -112,6 +178,7 @@ fn empty_body() -> FunctionBytecode {
         length: 0,
         num_locals: 0,
         num_boxes: 0,
+        hoisted_vars: Default::default(),
         captures: Vec::new(),
         children: Vec::new(),
         kind: crate::ast::FunctionKind::Normal,
@@ -287,32 +354,60 @@ impl Context {
 
     /// Compile `source` as a module registered under `specifier`.
     pub fn compile_module(&mut self, specifier: &str, source: &str) -> JsResult<Gc<JsObject>> {
+        let code = self.prepare_module(specifier, source)?;
+        Ok(self.install_module(specifier, code))
+    }
+
+    /// Compile without registering or running. Keep the result in a bounded
+    /// host cache keyed by specifier and exact source, within this context.
+    pub fn prepare_module(&mut self, specifier: &str, source: &str) -> JsResult<PreparedModule> {
         use crate::ast::SourceType;
-        let program = {
+        let (program, direct_eval) = {
             let mut parser =
                 crate::parser::Parser::new(source, SourceType::Module, self.interner.clone())
                     .map_err(|e| self.syntax_error(&e.message))?;
             parser.set_stack_headroom(self.stack_headroom());
-            parser
+            let program = parser
                 .parse_program()
-                .map_err(|e| self.syntax_error(&e.message))?
+                .map_err(|e| self.syntax_error(&e.message))?;
+            (program, parser.direct_eval)
         };
 
         let mut compiler = crate::compiler::Compiler::with_interner(self.interner.clone());
         compiler.set_stack_headroom(self.stack_headroom());
-        compiler.set_source(self.intern(source));
-        compiler.set_filename(self.intern(specifier));
-        compiler.set_has_direct_eval(crate::compiler::mentions_eval(source));
+        let filename = self.intern(specifier);
+        // A module body already owns its source. Avoid a duplicate copy
+        // and a permanent interner entry for the entire script.
+        compiler.set_source(crate::string::JsString::from_str(source));
+        compiler.set_filename(filename.clone());
+        compiler.vm_mode = self.vm_mode();
+        compiler.set_has_direct_eval(direct_eval);
         let compiled = compiler
             .compile_module(&program)
             .map_err(|e| self.syntax_error(&e.message))?;
 
-        let data = ModuleData {
-            specifier: self.intern(specifier),
+        Ok(PreparedModule {
+            specifier: filename,
             body: Ptr::new(compiled.body),
             bindings: compiled.bindings,
             exports: compiled.exports,
             requests: compiled.requests,
+        })
+    }
+
+    /// Register a fresh instance, resetting cells and link state on every use.
+    pub fn instantiate_module(&mut self, code: &PreparedModule) -> Gc<JsObject> {
+        let name = code.specifier.to_string_lossy();
+        self.install_module(&name, code.clone())
+    }
+
+    fn install_module(&mut self, specifier: &str, code: PreparedModule) -> Gc<JsObject> {
+        let data = ModuleData {
+            specifier: code.specifier,
+            body: code.body,
+            bindings: code.bindings,
+            exports: code.exports,
+            requests: code.requests,
             resolved: Lock::new(false),
             status: Lock::new(ModuleStatus::Unlinked),
             cells: Lock::new(Vec::new()),
@@ -325,7 +420,7 @@ impl Context {
             ObjectData::Module(Box::new(data)),
         ));
         self.register_module(specifier, obj.clone());
-        Ok(obj)
+        obj
     }
 
     /// Load, link and evaluate a module and everything it imports.
@@ -500,17 +595,34 @@ impl Context {
         self.set_module_status(module, ModuleStatus::Linking);
 
         // Own cells first, so an import cycle can find them.
-        let bindings = match &module.borrow().data {
-            ObjectData::Module(d) => d.bindings.clone(),
+        // A self-contained module has no foreign cells to resolve and
+        // no links that can re-enter this module. Keep one distinct cell
+        // per local and skip cloning both tables on that path.
+        let (count, imports) = match &module.borrow().data {
+            ObjectData::Module(d) => {
+                let local = d.requests.is_empty()
+                    && d.bindings
+                        .iter()
+                        .all(|(_, b)| matches!(b, BindingSource::Local))
+                    && d.exports
+                        .iter()
+                        .all(|(_, e)| matches!(e, ExportSource::Local(_)));
+                (d.bindings.len(), (!local).then(|| d.bindings.clone()))
+            }
             _ => return self.throw_type("not a module"),
         };
-        let mut cells = Vec::with_capacity(bindings.len());
-        for _ in &bindings {
+        let mut cells = Vec::with_capacity(count);
+        for _ in 0..count {
             cells.push(self.alloc_box(Value::Uninitialized));
         }
         if let ObjectData::Module(d) = &module.borrow().data {
             *d.cells.borrow_mut() = cells;
         }
+
+        let Some(bindings) = imports else {
+            self.set_module_status(module, ModuleStatus::Linked);
+            return Ok(());
+        };
 
         // Link what this module imports.
         let requests: Vec<JsStr> = match &module.borrow().data {
@@ -572,27 +684,37 @@ impl Context {
     fn resolve_export(&mut self, specifier: &JsStr, name: &JsStr) -> JsResult<Gc<VarBox>> {
         // A native module has no bindings; its namespace object is the source
         // of every export.
-        if let Some(dep) = self.lookup_module(&specifier.to_string_lossy()) {
-            let native = match &dep.borrow().data {
-                ObjectData::Module(d) if d.native => d.namespace.borrow().clone(),
-                _ => None,
-            };
-            if let Some(ns) = native {
-                let key = PropKey::from_string(name);
-                let v = self.get_object_property(&ns, &key, &Value::Object(ns.clone()))?;
-                return Ok(self.alloc_box(v));
-            }
-        }
-        let Some(dep) = self.lookup_module(&specifier.to_string_lossy()) else {
+        let key = specifier.to_string_lossy();
+        let Some(dep) = self.lookup_module(&key) else {
             return Err(self.make_error(
                 crate::context::ErrorKind::Reference,
-                &format!("module '{}' was not loaded", specifier.to_string_lossy()),
+                &format!("module '{}' was not loaded", key),
             ));
         };
+        let native = match &dep.borrow().data {
+            ObjectData::Module(d) if d.native => d.namespace.borrow().clone(),
+            _ => None,
+        };
+        if let Some(ns) = native {
+            let key = PropKey::from_string(name);
+            let v = self.get_object_property(&ns, &key, &Value::Object(ns.clone()))?;
+            return Ok(self.alloc_box(v));
+        }
         self.link_module(&dep)?;
 
         let exports = match &dep.borrow().data {
-            ObjectData::Module(d) => d.exports.clone(),
+            ObjectData::Module(d) => {
+                // Resolve local exports by their live cell without copying
+                // a whole export table on each namespace read.
+                if let Some((_, ExportSource::Local(i))) =
+                    d.exports.iter().find(|(exported, _)| exported.equals(name))
+                {
+                    if let Some(cell) = d.cells.borrow().get(*i as usize) {
+                        return Ok(cell.clone());
+                    }
+                }
+                d.exports.clone()
+            }
             _ => return self.throw_type("not a module"),
         };
         for (exported, source) in &exports {
@@ -600,16 +722,7 @@ impl Context {
                 continue;
             }
             return match source {
-                ExportSource::Local(i) => {
-                    let cell = match &dep.borrow().data {
-                        ObjectData::Module(d) => d.cells.borrow().get(*i as usize).cloned(),
-                        _ => None,
-                    };
-                    match cell {
-                        Some(c) => Ok(c),
-                        None => self.throw_type("the module binding is missing"),
-                    }
-                }
+                ExportSource::Local(_) => self.throw_type("the module binding is missing"),
                 // A re-export forwards to the module it came from.
                 ExportSource::Indirect { specifier, name } => self.resolve_export(specifier, name),
                 ExportSource::Star { .. } => {

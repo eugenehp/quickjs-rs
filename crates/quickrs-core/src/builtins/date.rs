@@ -320,7 +320,7 @@ fn constructor(ctx: &mut Context, _this: &Value, args: &[Value], _m: i32) -> JsR
         }
     };
 
-    let proto = ctx.intrinsics.date_prototype.clone();
+    let proto = ctx.prototype_from_new_target(ctx.intrinsics.date_prototype.clone())?;
     let obj = ctx.alloc_object(JsObject::with_data(
         ClassId::Date,
         proto,

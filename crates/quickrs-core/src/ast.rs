@@ -251,11 +251,16 @@ pub enum ExprKind {
     },
     Await(Box<Expr>),
 
+    /// Internal lexical slot holding a class field's evaluated property key.
+    ClassFieldKey(JsStr),
+    /// Invoke the class's instance initializer with the constructed receiver.
+    ClassFieldCall(JsStr),
     /// Installing a private field on `this`.
     ///
     /// Distinct from an assignment because a field initialiser *creates* the
     /// member, whereas `this.#x = v` requires it to exist already.
     DefinePrivateField {
+        kind: PropertyKind,
         name: JsStr,
         value: Box<Expr>,
     },

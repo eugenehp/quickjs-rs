@@ -102,8 +102,25 @@ impl Context {
     /// Look up a trap on the handler, returning `None` when it is absent and the
     /// operation should fall through to the target.
     pub fn proxy_trap(&mut self, handler: &Gc<JsObject>, name: &str) -> JsResult<Option<Value>> {
-        let key = PropKey::from_string(&self.intern(name));
-        let f = self.get_object_property(handler, &key, &Value::Object(handler.clone()))?;
+        let key = match name {
+            "get" => PropKey::Str(self.names.get.clone()),
+            "set" => PropKey::Str(self.names.set.clone()),
+            _ => PropKey::from_string(&self.intern(name)),
+        };
+        // A handler can be a proxy or have an inherited/accessor trap.
+        // Only the current own data descriptor of a plain handler is pure.
+        let direct = {
+            let obj = handler.borrow();
+            if matches!((&obj.class, &obj.data), (ClassId::Object, ObjectData::None)) {
+                obj.own_value(&key, &self.names.length).cloned()
+            } else {
+                None
+            }
+        };
+        let f = match direct {
+            Some(value) => value,
+            None => self.get_object_property(handler, &key, &Value::Object(handler.clone()))?,
+        };
         if f.is_nullish() {
             return Ok(None);
         }
@@ -136,8 +153,24 @@ impl Context {
         )?;
         // A non-configurable, non-writable data property on the target may not
         // be reported as a different value.
-        if let Some(p) = target.borrow().get_own(key) {
+        // Read the descriptor *after* the trap. Plain targets do not
+        // require cloning a data value just to test its attributes.
+        let object = target.borrow();
+        let fallback;
+        let descriptor =
+            if object.class == ClassId::Object && matches!(object.data, ObjectData::None) {
+                object.props().get(key)
+            } else {
+                fallback = object.get_own(key);
+                fallback.as_ref()
+            };
+        if let Some(p) = descriptor {
             if !p.flags.configurable() {
+                if matches!(&p.value, PropValue::Accessor(pair) if pair.get.is_none())
+                    && !result.is_undefined()
+                {
+                    return self.throw_type("the 'get' trap cannot supply a missing getter");
+                }
                 if let PropValue::Value(expected) = &p.value {
                     if !p.flags.writable() && !Value::same_value(expected, &result) {
                         return self
@@ -157,17 +190,42 @@ impl Context {
         receiver: &Value,
         throw_on_failure: bool,
     ) -> JsResult<()> {
-        let (target, handler) = self.proxy_parts(obj)?;
-        let Some(trap) = self.proxy_trap(&handler, "set")? else {
-            return self.set_property(&Value::Object(target), key, value, throw_on_failure);
+        self.proxy_set_status(obj, key, value, receiver, throw_on_failure)
+            .map(|_| ())
+    }
+
+    pub(crate) fn proxy_set_status(
+        &mut self,
+        obj: &Gc<JsObject>,
+        key: &PropKey,
+        value: Value,
+        receiver: &Value,
+        throw_on_failure: bool,
+    ) -> JsResult<bool> {
+        let mut current = obj.clone();
+        let (target, handler, trap) = loop {
+            let (target, handler) = self.proxy_parts(&current)?;
+            if let Some(trap) = self.proxy_trap(&handler, "set")? {
+                break (target, handler, trap);
+            }
+            if !matches!(target.borrow().data, ObjectData::Proxy(_)) {
+                return self.set_property_status(
+                    &Value::Object(target),
+                    key,
+                    value,
+                    receiver,
+                    throw_on_failure,
+                );
+            }
+            current = target;
         };
         let ok = self.call(
             trap,
             Value::Object(handler),
             &[
-                Value::Object(target),
+                Value::Object(target.clone()),
                 key.to_value(),
-                value,
+                value.clone(),
                 receiver.clone(),
             ],
         )?;
@@ -175,7 +233,27 @@ impl Context {
             let k = self.key_text(key);
             return self.throw_type(&format!("the 'set' trap rejected '{k}'"));
         }
-        Ok(())
+        if !ok.to_boolean() {
+            return Ok(false);
+        }
+        // The trap may itself have changed the target's descriptor.
+        // Invariant violations throw even for a non-strict assignment.
+        if let Some(prop) = self.get_own_property(&target, key)? {
+            if !prop.flags.configurable() {
+                match prop.value {
+                    PropValue::Value(actual)
+                        if !prop.flags.writable() && !Value::same_value(&value, &actual) =>
+                    {
+                        return self.throw_type("the 'set' trap changed a fixed property");
+                    }
+                    PropValue::Accessor(pair) if pair.set.is_none() => {
+                        return self.throw_type("the 'set' trap cannot supply a missing setter");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub fn proxy_has(&mut self, obj: &Gc<JsObject>, key: &PropKey) -> JsResult<bool> {
@@ -245,11 +323,10 @@ impl Context {
     pub fn proxy_own_keys(&mut self, obj: &Gc<JsObject>) -> JsResult<Vec<PropKey>> {
         let (target, handler) = self.proxy_parts(obj)?;
         let Some(trap) = self.proxy_trap(&handler, "ownKeys")? else {
-            let names = crate::object::OwnKeyNames {
-                length: self.names.length.clone(),
-            };
-            let keys = target.borrow().own_keys(&names);
-            return Ok(keys);
+            self.enter_call()?;
+            let keys = self.own_property_keys(&target);
+            self.leave_call();
+            return keys;
         };
         let r = self.call(
             trap,
@@ -279,26 +356,33 @@ impl Context {
             }
             out.push(self.to_property_key(&item)?);
         }
-        // Every non-configurable own property of the target must appear.
-        let names = crate::object::OwnKeyNames {
-            length: self.names.length.clone(),
-        };
-        let required: Vec<PropKey> = target
-            .borrow()
-            .own_keys(&names)
-            .into_iter()
-            .filter(|k| {
-                target
-                    .borrow()
-                    .get_own(k)
-                    .is_some_and(|p| !p.flags.configurable())
-            })
-            .collect();
-        for k in required {
-            if !out.contains(&k) {
-                return self.throw_type("the 'ownKeys' trap omitted a non-configurable property");
-            }
+        // Trap results must be unique even for extensible targets. Only
+        // perform target queries after the complete result has been read.
+        let reported: crate::sys::HashSet<_> = out.iter().collect();
+        if reported.len() != out.len() {
+            return self.throw_type("the 'ownKeys' trap returned duplicate keys");
         }
+        self.enter_call()?;
+        let check = (|| {
+            let extensible = self.is_extensible(&target)?;
+            let keys = self.own_property_keys(&target)?;
+            let mut missing = false;
+            for key in &keys {
+                let prop = self.get_own_property(&target, key)?;
+                if !reported.contains(key)
+                    && (!extensible || prop.is_some_and(|p| !p.flags.configurable()))
+                {
+                    missing = true;
+                }
+            }
+            if missing || (!extensible && keys.len() != out.len()) {
+                return self.throw_type("the 'ownKeys' trap returned inconsistent keys");
+            }
+            Ok(())
+        })();
+        self.leave_call();
+        check?;
+        drop(reported);
         Ok(out)
     }
 
@@ -309,7 +393,10 @@ impl Context {
     ) -> JsResult<Option<Property>> {
         let (target, handler) = self.proxy_parts(obj)?;
         let Some(trap) = self.proxy_trap(&handler, "getOwnPropertyDescriptor")? else {
-            return Ok(target.borrow().get_own(key));
+            self.enter_call()?;
+            let property = self.get_own_property(&target, key);
+            self.leave_call();
+            return property;
         };
         let r = self.call(
             trap,
@@ -345,18 +432,63 @@ impl Context {
         key: &PropKey,
         prop: Property,
     ) -> JsResult<bool> {
+        let mut desc = crate::object::PropertyDescriptor {
+            enumerable: Some(prop.flags.enumerable()),
+            configurable: Some(prop.flags.configurable()),
+            ..Default::default()
+        };
+        match prop.value {
+            PropValue::Value(value) => {
+                desc.value = Some(value);
+                desc.writable = Some(prop.flags.writable());
+            }
+            PropValue::Accessor(a) => {
+                desc.get = Some(a.get.unwrap_or(Value::Undefined));
+                desc.set = Some(a.set.unwrap_or(Value::Undefined));
+            }
+        }
+        self.proxy_define_descriptor(obj, key, desc, false)
+    }
+
+    pub(crate) fn proxy_define_descriptor(
+        &mut self,
+        obj: &Gc<JsObject>,
+        key: &PropKey,
+        descriptor: crate::object::PropertyDescriptor,
+        throw_on_failure: bool,
+    ) -> JsResult<bool> {
         let (target, handler) = self.proxy_parts(obj)?;
         let Some(trap) = self.proxy_trap(&handler, "defineProperty")? else {
-            self.define_own(&target, key.clone(), prop);
-            return Ok(true);
+            self.enter_call()?;
+            let result = self.define_property(&target, key, descriptor, throw_on_failure);
+            self.leave_call();
+            return result;
         };
-        let desc = super::object::descriptor_to_value(self, &prop);
+        // Preserve absent fields. Completing them here would change both
+        // the trap's argument and subsequent forwarding to the target.
+        let out = self.new_object();
+        for (name, field) in [
+            ("value", descriptor.value),
+            ("writable", descriptor.writable.map(Value::Bool)),
+            ("get", descriptor.get),
+            ("set", descriptor.set),
+            ("enumerable", descriptor.enumerable.map(Value::Bool)),
+            ("configurable", descriptor.configurable.map(Value::Bool)),
+        ] {
+            if let Some(value) = field {
+                self.define_value(&out, name, value, PropFlags::C_W_E);
+            }
+        }
+        let desc = Value::Object(out);
         let r = self.call(
             trap,
             Value::Object(handler),
             &[Value::Object(target.clone()), key.to_value(), desc],
         )?;
         if !r.to_boolean() {
+            if throw_on_failure {
+                return self.throw_type("the 'defineProperty' trap rejected the definition");
+            }
             return Ok(false);
         }
         // A definition that the target does not have is only legal when the
@@ -373,17 +505,36 @@ impl Context {
     }
 
     pub fn proxy_get_prototype(&mut self, obj: &Gc<JsObject>) -> JsResult<Option<Gc<JsObject>>> {
-        let (target, handler) = self.proxy_parts(obj)?;
-        let Some(trap) = self.proxy_trap(&handler, "getPrototypeOf")? else {
-            let p = target.borrow().proto().cloned();
-            return Ok(p);
+        // Transparent proxy chains must not grow the native stack.
+        let mut current = obj.clone();
+        let (target, handler, trap) = loop {
+            let (target, handler) = self.proxy_parts(&current)?;
+            if let Some(trap) = self.proxy_trap(&handler, "getPrototypeOf")? {
+                break (target, handler, trap);
+            }
+            if !matches!(target.borrow().data, ObjectData::Proxy(_)) {
+                return self.get_prototype_of(&target);
+            }
+            current = target;
         };
-        let r = self.call(trap, Value::Object(handler), &[Value::Object(target)])?;
-        match r {
-            Value::Object(o) => Ok(Some(o)),
-            Value::Null => Ok(None),
-            _ => self.throw_type("the 'getPrototypeOf' trap must return an object or null"),
+        let result = self.call(
+            trap,
+            Value::Object(handler),
+            &[Value::Object(target.clone())],
+        )?;
+        if !matches!(result, Value::Object(_) | Value::Null) {
+            return self.throw_type("the 'getPrototypeOf' trap must return an object or null");
         }
+        if !self.is_extensible(&target)? {
+            let actual = self
+                .get_prototype_of(&target)?
+                .map(Value::Object)
+                .unwrap_or(Value::Null);
+            if !Value::same_value(&result, &actual) {
+                return self.throw_type("the 'getPrototypeOf' trap contradicted a fixed prototype");
+            }
+        }
+        Ok(result.as_object().cloned())
     }
 
     pub fn proxy_set_prototype(
@@ -393,15 +544,29 @@ impl Context {
     ) -> JsResult<bool> {
         let (target, handler) = self.proxy_parts(obj)?;
         let Some(trap) = self.proxy_trap(&handler, "setPrototypeOf")? else {
-            target.borrow_mut().set_proto(proto);
-            return Ok(true);
+            return self.set_prototype_of(&target, proto);
         };
         let arg = match proto {
             Some(p) => Value::Object(p),
             None => Value::Null,
         };
-        let r = self.call(trap, Value::Object(handler), &[Value::Object(target), arg])?;
-        Ok(r.to_boolean())
+        let accepted = self
+            .call(
+                trap,
+                Value::Object(handler),
+                &[Value::Object(target.clone()), arg.clone()],
+            )?
+            .to_boolean();
+        if accepted && !self.is_extensible(&target)? {
+            let actual = self
+                .get_prototype_of(&target)?
+                .map(Value::Object)
+                .unwrap_or(Value::Null);
+            if !Value::same_value(&arg, &actual) {
+                return self.throw_type("the 'setPrototypeOf' trap changed a fixed prototype");
+            }
+        }
+        Ok(accepted)
     }
 
     pub fn proxy_is_extensible(&mut self, obj: &Gc<JsObject>) -> JsResult<bool> {
@@ -546,8 +711,8 @@ fn reflect_set(ctx: &mut Context, _t: &Value, args: &[Value], _m: i32) -> JsResu
     let target = Value::Object(obj);
     let receiver = args.get(3).cloned().unwrap_or_else(|| target.clone());
     // `Reflect.set` reports failure rather than throwing.
-    let r = ctx.set_property_with_receiver(&target, &key, value, &receiver, false);
-    Ok(Value::Bool(r.is_ok()))
+    ctx.set_property_status(&target, &key, value, &receiver, false)
+        .map(Value::Bool)
 }
 
 fn reflect_has(ctx: &mut Context, _t: &Value, args: &[Value], _m: i32) -> JsResult<Value> {
@@ -620,12 +785,15 @@ fn reflect_construct(ctx: &mut Context, _t: &Value, args: &[Value], _m: i32) -> 
         return ctx.throw_type("Reflect.construct expects a constructor");
     }
     let list = args.get(1).cloned().unwrap_or(Value::Undefined);
-    let call_args = if list.is_undefined() {
-        Vec::new()
-    } else {
-        ctx.array_like_to_vec(&list)?
-    };
-    ctx.construct(f, &call_args)
+    let new_target = args.get(2).unwrap_or(&f);
+    if !ctx.is_constructor(new_target) {
+        return ctx.throw_type("newTarget is not a constructor");
+    }
+    if !list.is_object() {
+        return ctx.throw_type("argumentsList must be an object");
+    }
+    let call_args = ctx.array_like_to_vec(&list)?;
+    ctx.construct_with_target(f.clone(), &call_args, new_target.clone())
 }
 
 fn reflect_define(ctx: &mut Context, _t: &Value, args: &[Value], _m: i32) -> JsResult<Value> {

@@ -72,14 +72,15 @@ impl Context {
             in_parameters,
             ..
         } = scope;
-        let program = {
+        let (program, direct_eval) = {
             let mut parser = Parser::new(source, SourceType::Script, self.interner.clone())
                 .map_err(|e| self.syntax_error_value(e, source, "<input>"))?;
             parser.set_stack_headroom(self.stack_headroom());
             parser.inherit_context(in_method, false, strict);
-            parser
+            let program = parser
                 .parse_program()
-                .map_err(|e| self.syntax_error_value(e, source, "<input>"))?
+                .map_err(|e| self.syntax_error_value(e, source, "<input>"))?;
+            (program, parser.direct_eval)
         };
         // A parameter initialiser's scope has `arguments` fixed, so evaluated
         // code may not declare it.
@@ -97,7 +98,8 @@ impl Context {
         compiler.set_stack_headroom(self.stack_headroom());
         compiler.set_source(self.intern(source));
         compiler.set_filename(self.intern("<input>"));
-        compiler.set_has_direct_eval(crate::compiler::mentions_eval(source));
+        compiler.vm_mode = self.vm_mode();
+        compiler.set_has_direct_eval(direct_eval);
         let bytecode = compiler
             .compile_eval_program(&program, outer, scope)
             .map_err(|e| self.syntax_error_value(e, source, "<input>"))?;
@@ -146,20 +148,22 @@ impl Context {
         name: &str,
         indirect: bool,
     ) -> JsResult<Value> {
-        let program = {
+        let (program, direct_eval) = {
             let mut parser = Parser::new(source, source_type, self.interner.clone())
                 .map_err(|e| self.syntax_error_value(e, source, name))?;
             parser.set_stack_headroom(self.stack_headroom());
-            parser
+            let program = parser
                 .parse_program()
-                .map_err(|e| self.syntax_error_value(e, source, name))?
+                .map_err(|e| self.syntax_error_value(e, source, name))?;
+            (program, parser.direct_eval)
         };
 
         let mut compiler = Compiler::with_interner(self.interner.clone());
         compiler.set_stack_headroom(self.stack_headroom());
         compiler.set_source(self.intern(source));
         compiler.set_filename(self.intern(name));
-        compiler.set_has_direct_eval(crate::compiler::mentions_eval(source));
+        compiler.vm_mode = self.vm_mode();
+        compiler.set_has_direct_eval(direct_eval);
         let compiled = if indirect {
             compiler.compile_indirect_eval(&program)
         } else {
@@ -1864,6 +1868,40 @@ mod json_error_symbol_tests {
         );
         assert!(run("var o = {}; o.self = o; JSON.stringify(o)").contains("cyclic"));
         assert!(run("JSON.stringify(1n)").contains("BigInt"));
+    }
+
+    #[test]
+    fn stringification_observes_key_snapshots_and_wrapper_conversion() {
+        assert_eq!(
+            run(r#"JSON.stringify(new Proxy(new Proxy({x:1},{}),{}))"#),
+            r#"{"x":1}"#
+        );
+        assert_eq!(
+            run(r#"let key=new String("x");key.toString=()=>"y";
+            JSON.stringify({y:1},[key,"y"])"#),
+            r#"{"y":1}"#
+        );
+        assert_eq!(
+            run(r#"let o={a:1,b:2};JSON.stringify(o,(k,v)=>{
+            if(k==="a")delete o.b; return k==="b"?3:v})"#),
+            r#"{"a":1,"b":3}"#
+        );
+        assert_eq!(
+            run(r#"JSON.stringify({x:1},null,"123456789😀").charCodeAt(11)"#),
+            "55357"
+        );
+    }
+
+    #[test]
+    fn expression_results_and_missing_getters() {
+        assert_eq!(
+            run("let a=[]; [delete a.length,delete (1+2),delete void 1].join()"),
+            "false,true,true"
+        );
+        assert_eq!(run("45;try{}finally{9}"), "undefined");
+        assert_eq!(run("try{4;throw 2}catch(e){}finally{1}"), "undefined");
+        assert_eq!(run("try{4}finally{1}"), "4");
+        assert_eq!(run("let o=Object.defineProperty({},'x',{set(v){}});try{new Proxy(o,{get(){return 2}}).x}catch(e){e.name}"),"TypeError");
     }
 
     #[test]

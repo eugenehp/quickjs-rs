@@ -26,6 +26,7 @@ fn install_number(ctx: &mut Context) {
         .clone()
         .expect("installed during bootstrap");
 
+    proto.borrow_mut().data = ObjectData::Primitive(Value::Int(0));
     ctx.define_method(&proto, "toString", to_string, 1, 0);
     ctx.define_method(&proto, "toLocaleString", to_string, 0, 0);
     ctx.define_method(&proto, "valueOf", value_of, 0, 0);
@@ -85,7 +86,7 @@ fn install_number(ctx: &mut Context) {
 const INTEGER: i32 = 0;
 const SAFE_INTEGER: i32 = 1;
 
-fn number_constructor(
+pub(crate) fn number_constructor(
     ctx: &mut Context,
     _this: &Value,
     args: &[Value],
@@ -99,7 +100,8 @@ fn number_constructor(
         Some(v) => Value::number(ctx.to_number(v)?),
     };
     if ctx.is_constructing() {
-        return Ok(Value::Object(ctx.to_object(&primitive)?));
+        let boxed = ctx.to_object(&primitive)?;
+        return ctx.finish_fresh_constructor(boxed);
     }
     Ok(primitive)
 }
@@ -183,19 +185,32 @@ fn to_precision(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) ->
 }
 
 /// `Number.isInteger` and `Number.isSafeInteger`.
-fn is_integer(_ctx: &mut Context, _this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+pub(crate) fn is_integer(
+    _ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
     // These do not convert: a non-number argument is simply false.
     let Some(n) = args.first().and_then(|v| v.as_f64()) else {
         return Ok(Value::Bool(false));
     };
+    Ok(Value::Bool(integer_test(n, magic)))
+}
+pub(crate) fn integer_test(n: f64, magic: i32) -> bool {
     let integral = n.is_finite() && fmath::fract(n) == 0.0;
-    Ok(Value::Bool(match magic {
+    match magic {
         SAFE_INTEGER => integral && fmath::abs(n) <= 9007199254740991.0,
         _ => integral,
-    }))
+    }
 }
 
-fn is_finite(_ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn is_finite(
+    _ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     Ok(Value::Bool(
         args.first()
             .and_then(|v| v.as_f64())
@@ -203,7 +218,12 @@ fn is_finite(_ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> 
     ))
 }
 
-fn is_nan(_ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn is_nan(
+    _ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     Ok(Value::Bool(
         args.first()
             .and_then(|v| v.as_f64())
@@ -234,7 +254,8 @@ fn boolean_constructor(
 ) -> JsResult<Value> {
     let primitive = Value::Bool(args.first().map(|v| v.to_boolean()).unwrap_or(false));
     if ctx.is_constructing() {
-        return Ok(Value::Object(ctx.to_object(&primitive)?));
+        let boxed = ctx.to_object(&primitive)?;
+        return ctx.finish_fresh_constructor(boxed);
     }
     Ok(primitive)
 }
@@ -319,12 +340,44 @@ fn install_math(ctx: &mut Context) {
 static UNARY_NAMES: &[&str] = &[
     "abs", "floor", "ceil", "round", "trunc", "sqrt", "cbrt", "sign", "exp", "expm1", "log",
     "log2", "log10", "log1p", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
-    "asinh", "acosh", "atanh", "fround", "clz32",
+    "asinh", "acosh", "atanh", "fround", "clz32", "f16round",
 ];
 
-fn unary(ctx: &mut Context, _this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+pub(crate) fn unary(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
     let x = ctx.to_number(args.first().unwrap_or(&Value::Undefined))?;
-    let r = match magic as usize {
+    Ok(unary_value(x, magic))
+}
+
+pub(crate) fn unary_value(x: f64, magic: i32) -> Value {
+    Value::number(unary_numeric(x, magic))
+}
+pub(crate) fn unary_lanes<const N: usize>(input: &[f64; N], out: &mut [f64; N], magic: i32) {
+    macro_rules! apply {
+        ($f:expr) => {
+            for (x, y) in input.iter().zip(out) {
+                *y = ($f)(*x);
+            }
+        };
+    }
+    match magic {
+        0 => apply!(fmath::abs),
+        1 => apply!(fmath::floor),
+        2 => apply!(fmath::ceil),
+        26 => apply!(|x| x as f32 as f64),
+        5 => apply!(fmath::sqrt),
+        14 => apply!(fmath::sin),
+        15 => apply!(fmath::cos),
+        _ => apply!(|x| unary_numeric(x, magic)),
+    }
+}
+
+pub(crate) fn unary_numeric(x: f64, magic: i32) -> f64 {
+    match magic as usize {
         0 => fmath::abs(x),
         1 => fmath::floor(x),
         2 => fmath::ceil(x),
@@ -354,14 +407,10 @@ fn unary(ctx: &mut Context, _this: &Value, args: &[Value], magic: i32) -> JsResu
         24 => fmath::acosh(x),
         25 => fmath::atanh(x),
         26 => x as f32 as f64,
-        27 => {
-            return Ok(Value::Int(
-                crate::ops::f64_to_int32(x).leading_zeros() as i32
-            ))
-        }
+        27 => crate::ops::f64_to_int32(x).leading_zeros() as f64,
+        28 => super::typedarray::f16_to_f64(super::typedarray::f64_to_f16(x)),
         _ => f64::NAN,
-    };
-    Ok(Value::number(r))
+    }
 }
 
 /// `Math.round`: halves go towards positive infinity, so `-0.5` rounds to `-0`
@@ -389,29 +438,106 @@ fn js_sign(x: f64) -> f64 {
     }
 }
 
-fn atan2(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn atan2(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     let y = ctx.to_number(args.first().unwrap_or(&Value::Undefined))?;
     let x = ctx.to_number(args.get(1).unwrap_or(&Value::Undefined))?;
     Ok(Value::number(fmath::atan2(y, x)))
 }
 
-fn pow(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn pow(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     let x = ctx.to_number(args.first().unwrap_or(&Value::Undefined))?;
     let y = ctx.to_number(args.get(1).unwrap_or(&Value::Undefined))?;
     Ok(Value::number(crate::ops::js_pow(x, y)))
 }
 
 /// `Math.imul`: 32-bit integer multiplication with wrap-around.
-fn imul(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn imul(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     let a = ctx.to_int32(args.first().unwrap_or(&Value::Undefined))?;
     let b = ctx.to_int32(args.get(1).unwrap_or(&Value::Undefined))?;
     Ok(Value::Int(a.wrapping_mul(b)))
 }
 
-const MIN: i32 = 0;
-const MAX: i32 = 1;
+pub(crate) const MIN: i32 = 0;
+pub(crate) const MAX: i32 = 1;
 
-fn min_max(ctx: &mut Context, _this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+const ANGLE: i32 = 2;
+const PRODUCT: i32 = 3;
+const LENGTH: i32 = 4;
+const POWER: i32 = 5;
+pub(crate) fn binary_intrinsic(func: crate::object::NativeFn, tag: i32) -> Option<i32> {
+    let p = func as usize;
+    if p == min_max as *const () as usize && matches!(tag, MIN | MAX) {
+        Some(tag)
+    } else if p == atan2 as *const () as usize {
+        Some(ANGLE)
+    } else if p == imul as *const () as usize {
+        Some(PRODUCT)
+    } else if p == hypot as *const () as usize {
+        Some(LENGTH)
+    } else if p == pow as *const () as usize {
+        Some(POWER)
+    } else {
+        None
+    }
+}
+#[inline]
+pub(crate) fn binary_numeric(x: f64, y: f64, kind: i32) -> f64 {
+    match kind {
+        MIN | MAX if x.is_nan() || y.is_nan() => f64::NAN,
+        MIN => {
+            if y < x || (y == 0. && x == 0. && y.is_sign_negative()) {
+                y
+            } else {
+                x
+            }
+        }
+        MAX => {
+            if y > x || (y == 0. && x == 0. && x.is_sign_negative()) {
+                y
+            } else {
+                x
+            }
+        }
+        ANGLE => fmath::atan2(x, y),
+        PRODUCT => {
+            fn int(n: f64) -> i32 {
+                if n >= i32::MIN as f64 && n <= i32::MAX as f64 {
+                    n as i32
+                } else {
+                    crate::ops::f64_to_int32(n)
+                }
+            }
+            int(x).wrapping_mul(int(y)) as f64
+        }
+        LENGTH if x.is_infinite() || y.is_infinite() => f64::INFINITY,
+        LENGTH if x.is_nan() || y.is_nan() => f64::NAN,
+        // The norm of (0, x) is exactly |x| for every finite input.
+        LENGTH => fmath::hypot(x.abs(), y),
+        POWER => crate::ops::js_pow(x, y),
+        _ => unreachable!(),
+    }
+}
+pub(crate) fn min_max(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
     let mut best = if magic == MIN {
         f64::INFINITY
     } else {
@@ -445,7 +571,12 @@ fn min_max(ctx: &mut Context, _this: &Value, args: &[Value], magic: i32) -> JsRe
     Ok(Value::number(best))
 }
 
-fn hypot(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn hypot(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     let mut acc = 0.0f64;
     let mut any_infinite = false;
     let mut any_nan = false;
