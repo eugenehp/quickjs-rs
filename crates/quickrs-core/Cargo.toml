@@ -20,6 +20,7 @@ hashbrown = { version = "0.17", default-features = false, features = ["default-h
 libm = { version = "0.2", default-features = false }
 
 [features]
+diagnostics = ["std"]
 default = ["std", "unicode-normalize", "unicode-properties"]
 
 # Host integration: `Date`, file and process access, the `std`/`os` modules.

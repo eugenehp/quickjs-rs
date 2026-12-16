@@ -24,24 +24,30 @@ pub fn build(ctx: &mut Context) -> Gc<JsObject> {
     ctx.define_method(&m, "now", now, 0, 0);
     ctx.define_method(&m, "setInterval", set_interval, 2, 0);
     ctx.define_method(&m, "clearInterval", clear_timeout, 1, 0);
-    ctx.define_method(&m, "open", open_fd, 3, 0);
-    ctx.define_method(&m, "close", close_fd, 1, 0);
-    ctx.define_method(&m, "seek", seek_fd, 3, 0);
-    ctx.define_method(&m, "read", read_fd, 4, 0);
-    ctx.define_method(&m, "write", write_fd, 4, 0);
-    ctx.define_method(&m, "isatty", isatty, 1, 0);
-    ctx.define_method(&m, "ttyGetWinSize", tty_get_win_size, 1, 0);
-    ctx.define_method(&m, "ttySetRaw", tty_set_raw, 1, 0);
-    ctx.define_method(&m, "utimes", utimes, 3, 0);
+    #[cfg(unix)]
+    {
+        ctx.define_method(&m, "open", open_fd, 3, 0);
+        ctx.define_method(&m, "close", close_fd, 1, 0);
+        ctx.define_method(&m, "seek", seek_fd, 3, 0);
+        ctx.define_method(&m, "read", read_fd, 4, 0);
+        ctx.define_method(&m, "write", write_fd, 4, 0);
+        ctx.define_method(&m, "isatty", isatty, 1, 0);
+        ctx.define_method(&m, "ttyGetWinSize", tty_get_win_size, 1, 0);
+        ctx.define_method(&m, "ttySetRaw", tty_set_raw, 1, 0);
+        ctx.define_method(&m, "utimes", utimes, 3, 0);
+    }
     ctx.define_method(&m, "readlink", readlink, 1, 0);
     ctx.define_method(&m, "symlink", symlink, 2, 0);
-    ctx.define_method(&m, "exec", exec, 2, 0);
-    ctx.define_method(&m, "waitpid", waitpid, 2, 0);
-    ctx.define_method(&m, "pipe", pipe, 0, 0);
-    ctx.define_method(&m, "kill", kill, 2, 0);
-    ctx.define_method(&m, "dup", dup, 1, 0);
-    ctx.define_method(&m, "dup2", dup2, 2, 0);
-    ctx.define_method(&m, "signal", signal, 2, 0);
+    #[cfg(unix)]
+    {
+        ctx.define_method(&m, "exec", exec, 2, 0);
+        ctx.define_method(&m, "waitpid", waitpid, 2, 0);
+        ctx.define_method(&m, "pipe", pipe, 0, 0);
+        ctx.define_method(&m, "kill", kill, 2, 0);
+        ctx.define_method(&m, "dup", dup, 1, 0);
+        ctx.define_method(&m, "dup2", dup2, 2, 0);
+        ctx.define_method(&m, "signal", signal, 2, 0);
+    }
     ctx.define_method(&m, "setReadHandler", set_handler, 2, READ_HANDLER);
     ctx.define_method(&m, "mkdtemp", mkdtemp, 1, 0);
     ctx.define_method(&m, "mkstemp", mkstemp, 1, 0);

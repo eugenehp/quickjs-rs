@@ -19,6 +19,7 @@ pub fn install(ctx: &mut Context) {
         .clone()
         .expect("installed during bootstrap");
 
+    ctx.define_value(&proto, "length", Value::Int(0), PropFlags::NONE);
     ctx.define_method(&proto, "charAt", char_at, 1, 0);
     ctx.define_method(&proto, "charCodeAt", char_code_at, 1, 0);
     ctx.define_method(&proto, "codePointAt", code_point_at, 1, 0);
@@ -221,7 +222,7 @@ fn is_regexp(v: &Value) -> bool {
 }
 
 /// `String(value)` and `new String(value)`.
-fn string_constructor(
+pub(crate) fn string_constructor(
     ctx: &mut Context,
     _this: &Value,
     args: &[Value],
@@ -231,7 +232,7 @@ fn string_constructor(
         None => JsString::empty(),
         // `String(symbol)` is allowed and gives the description form, even
         // though `ToString(symbol)` throws.
-        Some(Value::Sym(sym)) => {
+        Some(Value::Sym(sym)) if !ctx.is_constructing() => {
             let desc = sym
                 .description
                 .as_ref()
@@ -242,7 +243,8 @@ fn string_constructor(
         Some(v) => ctx.to_js_string(v)?,
     };
     if ctx.is_constructing() {
-        return Ok(Value::Object(ctx.to_object(&Value::Str(s))?));
+        let boxed = ctx.to_object(&Value::Str(s))?;
+        return ctx.finish_fresh_constructor(boxed);
     }
     Ok(Value::Str(s))
 }
@@ -269,6 +271,29 @@ fn value_of(ctx: &mut Context, this: &Value, _args: &[Value], _magic: i32) -> Js
     Ok(Value::Str(this_string(ctx, this)?))
 }
 
+/// Only immediate primitive arguments may be folded. In particular pattern
+/// operations can dispatch through a user-defined symbol even on a primitive.
+pub(crate) fn pure_method(f: crate::object::NativeFn) -> bool {
+    [
+        char_at as crate::object::NativeFn,
+        char_code_at,
+        code_point_at,
+        index_of,
+        contains,
+        slice,
+        substring,
+        substr,
+        trim,
+        change_case,
+        repeat,
+    ]
+    .iter()
+    .any(|x| *x as usize == f as usize)
+}
+pub(crate) fn bounded_args(f: crate::object::NativeFn, args: &[Value]) -> bool {
+    f as usize != repeat as *const () as usize
+        || matches!(args,[Value::Int(n)] if (0..=8).contains(n))
+}
 fn char_at(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
     let s = this_string(ctx, this)?;
     let i = ctx.to_integer_or_infinity(args.first().unwrap_or(&Value::Undefined))?;
@@ -282,7 +307,12 @@ fn char_at(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsRe
     )))
 }
 
-fn char_code_at(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn char_code_at(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     let s = this_string(ctx, this)?;
     let i = ctx.to_integer_or_infinity(args.first().unwrap_or(&Value::Undefined))?;
     if i < 0.0 || i >= s.len() as f64 {
@@ -291,7 +321,12 @@ fn char_code_at(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) ->
     Ok(Value::Int(s.unit(i as usize) as i32))
 }
 
-fn code_point_at(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn code_point_at(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     let s = this_string(ctx, this)?;
     let i = ctx.to_integer_or_infinity(args.first().unwrap_or(&Value::Undefined))?;
     if i < 0.0 || i >= s.len() as f64 {
@@ -355,13 +390,24 @@ fn contains(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsRe
     // These three take a string, not a pattern: a regular expression here is
     // a mistake the language reports rather than silently stringifying.
     if let Some(arg) = args.first() {
-        if is_regexp(arg) {
+        if arg.is_object() && {
+            let sym = PropKey::Sym(ctx.well_known.get(WellKnownSymbol::Match).clone());
+            let matcher = ctx.get_property(arg, &sym)?;
+            if matcher.is_undefined() {
+                is_regexp(arg)
+            } else {
+                matcher.to_boolean()
+            }
+        } {
             return ctx.throw_type("the search argument must not be a regular expression");
         }
     }
     let needle = ctx.to_js_string(args.first().unwrap_or(&Value::Undefined))?;
     let pos = match args.get(1) {
-        Some(v) if !v.is_undefined() => ctx.to_integer_or_infinity(v)?.max(0.0) as usize,
+        Some(v) if !v.is_undefined() => {
+            // Clamp before integer arithmetic, including +Infinity.
+            (ctx.to_integer_or_infinity(v)?.max(0.0) as usize).min(s.len())
+        }
         _ => {
             if magic == ENDS_WITH {
                 s.len()
@@ -373,7 +419,7 @@ fn contains(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsRe
     let r = match magic {
         INCLUDES => s.index_of(&needle, pos).is_some(),
         STARTS_WITH => {
-            pos + needle.len() <= s.len()
+            needle.len() <= s.len() - pos
                 && (0..needle.len()).all(|j| s.unit(pos + j) == needle.unit(j))
         }
         _ => {
@@ -396,7 +442,12 @@ fn relative(value: f64, len: usize) -> usize {
     }
 }
 
-fn slice(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn slice(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     let s = this_string(ctx, this)?;
     let len = s.len();
     let start = match args.first() {
@@ -466,6 +517,9 @@ fn repeat(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsRes
     let n = ctx.to_integer_or_infinity(args.first().unwrap_or(&Value::Undefined))?;
     if n < 0.0 || n.is_infinite() {
         return ctx.throw_range("invalid repeat count");
+    }
+    if s.is_empty() || n == 1.0 {
+        return Ok(Value::Str(s));
     }
     let n = n as usize;
     // Guard against an allocation that cannot succeed.
@@ -544,6 +598,42 @@ fn trim(ctx: &mut Context, this: &Value, _args: &[Value], magic: i32) -> JsResul
 /// one code point can map to several.
 fn change_case(ctx: &mut Context, this: &Value, _args: &[Value], magic: i32) -> JsResult<Value> {
     let s = this_string(ctx, this)?;
+    if let crate::string::Repr::Latin1(bytes) = s.repr() {
+        if bytes.is_ascii() {
+            let change = if magic == LOWER {
+                u8::is_ascii_uppercase
+            } else {
+                u8::is_ascii_lowercase
+            };
+            if !bytes.iter().any(change) {
+                return Ok(Value::Str(s));
+            }
+            let mapped = if magic == LOWER {
+                bytes.to_ascii_lowercase()
+            } else {
+                bytes.to_ascii_uppercase()
+            };
+            return Ok(Value::Str(JsString::from_latin1(mapped)));
+        }
+    }
+    // Final sigma depends on the surrounding cased letters. Keep
+    // unpaired UTF-16 surrogates as boundaries and preserve their units.
+    if magic == LOWER && (0..s.len()).any(|i| s.unit(i) == 0x03a3) {
+        let mut sb = StringBuilder::with_capacity(s.len());
+        let mut run = String::new();
+        for c in char::decode_utf16(s.to_utf16()) {
+            match c {
+                Ok(c) => run.push(c),
+                Err(e) => {
+                    sb.push_str(&run.to_lowercase());
+                    run.clear();
+                    sb.push_unit(e.unpaired_surrogate())
+                }
+            }
+        }
+        sb.push_str(&run.to_lowercase());
+        return Ok(Value::Str(sb.finish()));
+    }
     let mut sb = StringBuilder::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
@@ -568,14 +658,22 @@ fn change_case(ctx: &mut Context, this: &Value, _args: &[Value], magic: i32) -> 
     Ok(Value::Str(sb.finish()))
 }
 
-fn split(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn split(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     // A separator with a `Symbol.split` method takes over entirely.
     if let Some(sep) = args.first() {
-        if !sep.is_nullish() {
+        if sep.is_object() {
             let m = ctx.get_property(
                 sep,
                 &PropKey::Sym(ctx.well_known.get(WellKnownSymbol::Split).clone()),
             )?;
+            if !m.is_nullish() && !ctx.is_callable(&m) {
+                return ctx.throw_type("symbol method is not callable");
+            }
             if ctx.is_callable(&m) {
                 let limit = args.get(1).cloned().unwrap_or(Value::Undefined);
                 return ctx.call(m, sep.clone(), &[this.clone(), limit]);
@@ -589,6 +687,7 @@ fn split(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResu
     };
     let separator = args.first().cloned().unwrap_or(Value::Undefined);
 
+    let sep = ctx.to_js_string(&separator)?;
     if limit == 0 {
         return Ok(Value::Object(ctx.new_array_from(Vec::new())));
     }
@@ -596,8 +695,6 @@ fn split(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResu
     if separator.is_undefined() {
         return Ok(Value::Object(ctx.new_array_from(vec![Value::Str(s)])));
     }
-    let sep = ctx.to_js_string(&separator)?;
-
     let mut out: Vec<Value> = Vec::new();
     // An empty separator splits into individual code units.
     if sep.is_empty() {
@@ -626,10 +723,15 @@ fn split(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResu
 ///
 /// A `RegExp` pattern goes through `Symbol.replace`, which is not implemented
 /// yet; this handles the string-pattern forms.
-fn replace(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+pub(crate) fn replace(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
     // A pattern with a `Symbol.replace` method takes over entirely.
     if let Some(pattern) = args.first() {
-        if !pattern.is_nullish() {
+        if pattern.is_object() {
             // `replaceAll` rejects a non-global pattern.
             if magic == ALL && is_regexp(pattern) {
                 let flags =
@@ -643,6 +745,9 @@ fn replace(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsRes
                 pattern,
                 &PropKey::Sym(ctx.well_known.get(WellKnownSymbol::Replace).clone()),
             )?;
+            if !m.is_nullish() && !ctx.is_callable(&m) {
+                return ctx.throw_type("symbol method is not callable");
+            }
             if ctx.is_callable(&m) {
                 let replacement = args.get(1).cloned().unwrap_or(Value::Undefined);
                 return ctx.call(m, pattern.clone(), &[this.clone(), replacement]);

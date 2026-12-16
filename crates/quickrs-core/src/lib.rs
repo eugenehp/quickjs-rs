@@ -20,6 +20,16 @@
 
 extern crate alloc;
 
+#[cfg(feature = "diagnostics")]
+pub mod diagnostics;
+
+macro_rules! count_event {
+    ($key:literal) => {{
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::event($key);
+    }};
+}
+
 pub mod ast;
 pub mod r#async;
 pub mod async_generator;
@@ -47,3 +57,6 @@ pub mod sys;
 pub mod unicode;
 pub mod value;
 pub mod vm;
+
+#[cfg(feature = "std")]
+pub mod worker_memory;

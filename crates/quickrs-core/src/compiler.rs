@@ -84,6 +84,15 @@ struct Scope {
     catch_params: Vec<usize>,
 }
 
+// A jump that crosses the target of a nested loop must unwind its
+// handler and iterator, interleaved with the enclosing finally blocks.
+#[derive(Clone)]
+enum ExitAction {
+    Statements(Vec<Stmt>),
+    Catch(u32),
+    Iteration { close: Option<bool>, line: u32 },
+}
+
 /// A statement a `break` or `continue` can target.
 struct BreakableScope {
     labels: Vec<JsStr>,
@@ -96,6 +105,7 @@ struct BreakableScope {
 
 /// A jump awaiting a `break` or `continue` target.
 struct PendingJump {
+    span: Span,
     patch: crate::bytecode::Patch,
     label: Option<JsStr>,
     is_continue: bool,
@@ -134,6 +144,10 @@ pub struct EnclosingCode {
     pub in_method: bool,
     /// A `with` scope, or a function's `eval` scope object, is on the chain.
     pub in_with: bool,
+    /// Whether the enclosing non-arrow function provides new.target.
+    pub allows_new_target: bool,
+    /// Direct eval in a field initializer may not reference arguments.
+    pub in_initializer: bool,
     /// The caller is a function rather than the global scope.
     pub in_function: bool,
     /// The call sits in a parameter initialiser, where `var` is not allowed to
@@ -150,6 +164,7 @@ struct FunctionState {
     scopes: Vec<Scope>,
     num_locals: u32,
     num_boxes: u32,
+    hoisted_vars: Vec<(bool, SlotIndex)>,
     captures: Vec<Capture>,
     /// Maps an enclosing binding's name identity to the upvalue index that
     /// forwards it.
@@ -165,6 +180,9 @@ struct FunctionState {
     is_arrow: bool,
     is_method: bool,
     is_derived_constructor: bool,
+    allows_new_target: bool,
+    in_initializer: bool,
+    super_initializer: Option<JsStr>,
     uses_arguments: bool,
     /// Open `break`/`continue` jumps for the enclosing breakable statements.
     pending: Vec<PendingJump>,
@@ -173,7 +191,7 @@ struct FunctionState {
     /// A `break`, `continue` or `return` that leaves a protected region has to
     /// run each `finally` it escapes before the jump takes effect, so the
     /// compiler emits a copy of every one of them at that point.
-    finally_stack: Vec<Vec<Stmt>>,
+    finally_stack: Vec<ExitAction>,
     /// The enclosing statements a `break` or `continue` can target, innermost
     /// last.
     breakables: Vec<BreakableScope>,
@@ -184,6 +202,7 @@ struct FunctionState {
     /// True inside a `with` body, where an unresolved name goes through the
     /// scope chain rather than straight to the global object.
     in_with: bool,
+    outer_with: bool,
     /// Scope descriptors for the direct `eval` calls in this function.
     eval_scopes: Vec<crate::bytecode::EvalScope>,
     /// True while a parameter list is being compiled, where a direct `eval`
@@ -265,6 +284,7 @@ pub struct Compiler {
     /// True when the source contains a direct `eval`, which forces every
     /// binding into a box: the evaluated code may read or write any of them.
     has_direct_eval: bool,
+    pub(crate) vm_mode: crate::context::VmMode,
     /// True while compiling code evaluated by a direct `eval` inside a
     /// function, where a `var` belongs to the calling frame.
     eval_in_function: bool,
@@ -380,6 +400,7 @@ impl Compiler {
             source: None,
             filename: None,
             has_direct_eval: false,
+            vm_mode: crate::context::VmMode::default(),
             eval_in_function: false,
             eval_in_parameters: false,
             eval_var_env: HashSet::new(),
@@ -455,6 +476,8 @@ impl Compiler {
             program,
             in_with || (in_function && !own_vars),
             !own_vars,
+            scope.allows_new_target,
+            scope.in_initializer,
         )?;
         self.stack.pop();
         Ok(body)
@@ -462,7 +485,7 @@ impl Compiler {
 
     /// Compile a whole program into a function that, when called, runs it.
     pub fn compile_program(&mut self, program: &Program) -> CompileResult<FunctionBytecode> {
-        self.compile_program_in_with(program, false, true)
+        self.compile_program_in_with(program, false, true, false, false)
     }
 
     /// Compile source handed to an indirect `eval`.
@@ -472,7 +495,7 @@ impl Compiler {
     /// go out with it; strict code keeps both to itself.
     pub fn compile_indirect_eval(&mut self, program: &Program) -> CompileResult<FunctionBytecode> {
         self.in_eval = true;
-        self.compile_program_in_with(program, false, !program.strict)
+        self.compile_program_in_with(program, false, !program.strict, false, false)
     }
 
     /// Compile a program that may sit inside an enclosing `with` body.
@@ -485,6 +508,8 @@ impl Compiler {
         program: &Program,
         in_with: bool,
         global_vars: bool,
+        allows_new_target: bool,
+        in_initializer: bool,
     ) -> CompileResult<FunctionBytecode> {
         self.strict = program.strict || self.strict;
         let strict = self.strict;
@@ -499,6 +524,8 @@ impl Compiler {
             },
             captured,
         );
+        self.f().allows_new_target = allows_new_target;
+        self.f().in_initializer = in_initializer;
         // Code evaluated inside a `with` body resolves names through the scope
         // objects first, just as the surrounding code does.
         self.f().in_with = in_with;
@@ -519,7 +546,7 @@ impl Compiler {
         // Upstream names every program body `<eval>`, which is what a stack
         // trace shows for the outermost frame.
         let name = self.intern_name("<eval>");
-        Ok(self.pop_function(Some(name), 0, None, 0))
+        self.pop_function(Some(name), 0, None, 0)
     }
 
     /// Compile a module body, collecting its import and export tables.
@@ -593,7 +620,7 @@ impl Compiler {
         self.emit(Instr::ReturnUndefined, 0);
 
         let name = self.intern_name("<eval>");
-        let body = self.pop_function(Some(name), 0, None, 0);
+        let body = self.pop_function(Some(name), 0, None, 0)?;
         Ok(CompiledModule {
             body,
             bindings: core::mem::take(&mut self.module_bindings),
@@ -871,11 +898,13 @@ impl Compiler {
             is_global_scope,
         } = shape;
         let inherited_directive = self.stack.last().map(|f| f.own_use_strict).unwrap_or(false);
+        let outer_with = self.stack.last().is_some_and(|f| f.in_with || f.outer_with);
         self.stack.push(FunctionState {
             builder: CodeBuilder::new(),
             scopes: vec![Scope::default()],
             num_locals: 0,
             num_boxes: 0,
+            hoisted_vars: Vec::new(),
             captures: Vec::new(),
             upvalue_map: HashMap::new(),
             children: Vec::new(),
@@ -888,6 +917,9 @@ impl Compiler {
             is_arrow,
             is_method,
             is_derived_constructor: false,
+            allows_new_target: false,
+            in_initializer: false,
+            super_initializer: None,
             uses_arguments: false,
             pending: Vec::new(),
             finally_stack: Vec::new(),
@@ -895,6 +927,7 @@ impl Compiler {
             pending_labels: Vec::new(),
             is_global_scope,
             in_with: false,
+            outer_with,
             eval_scopes: Vec::new(),
             in_parameters: false,
             params_have_expressions: false,
@@ -910,7 +943,7 @@ impl Compiler {
         length: u32,
         source: Option<JsStr>,
         line: u32,
-    ) -> FunctionBytecode {
+    ) -> CompileResult<FunctionBytecode> {
         self.pop_function_spanned(name, length, source, line, None)
     }
 
@@ -921,8 +954,20 @@ impl Compiler {
         source: Option<JsStr>,
         line: u32,
         source_range: Option<(u32, u32)>,
-    ) -> FunctionBytecode {
+    ) -> CompileResult<FunctionBytecode> {
         let mut f = self.stack.pop().expect("a function is being compiled");
+        // Labels never cross a function or eval boundary. Do not let an
+        // unresolved jump sentinel reach bytecode optimization.
+        if let Some(jump) = f.pending.first() {
+            return self.error(
+                if jump.is_continue {
+                    "invalid continue target"
+                } else {
+                    "invalid break target"
+                },
+                jump.span,
+            );
+        }
         crate::bytecode::optimize(
             &mut f.builder.code,
             &mut f.builder.lines,
@@ -930,8 +975,19 @@ impl Compiler {
         );
         let constants = f.builder.constants;
         let keys = FunctionBytecode::index_keys(&constants);
-        FunctionBytecode {
+        Ok(FunctionBytecode {
             name,
+            register_spans: self.vm_mode != crate::context::VmMode::Stack
+                && !self.has_direct_eval
+                && !f.outer_with
+                && !f.in_with,
+            register_code: if self.has_direct_eval || f.in_with || f.outer_with {
+                Default::default()
+            } else {
+                crate::vm::registers::Compiled::new(&f.builder.code, self.vm_mode)
+            },
+            number_loops: crate::vm::counting::Loop::lower(&f.builder.code),
+            numeric_stores: crate::vm::registers::Plan::lower(&f.builder.code),
             code: f.builder.code,
             lines: f.builder.lines,
             offsets: f.builder.offsets,
@@ -940,6 +996,7 @@ impl Compiler {
             length,
             num_locals: f.num_locals,
             num_boxes: f.num_boxes,
+            hoisted_vars: f.hoisted_vars.into_boxed_slice(),
             captures: f.captures,
             children: f.children,
             kind: f.kind,
@@ -960,7 +1017,7 @@ impl Compiler {
             filename: self.filename.clone(),
             source_range,
             line,
-        }
+        })
     }
 
     #[inline]
@@ -1040,13 +1097,28 @@ impl Compiler {
             self.f().num_locals += 1;
             Storage::Local(slot)
         };
+        if kind == BindingKind::Var {
+            let slot = match storage {
+                Storage::Local(i) => (false, i),
+                Storage::Boxed(i) => (true, i),
+                Storage::Upvalue(_) => unreachable!(),
+            };
+            self.f().hoisted_vars.push(slot);
+        }
         let binding = Binding { storage, kind };
         // A `var` redeclaring an existing binding keeps the original slot, which
         // is why an existing entry is not overwritten for `Var`.
         let scope = self.f().scopes.last_mut().expect("at least one scope");
         if kind == BindingKind::Var {
             if let Some(existing) = scope.names.get(&key) {
-                return *existing;
+                // A named function expression is outside the variable
+                // environment. A body var shadows it, even without an
+                // initializer. Parameter defaults retain their original cell.
+                if existing.kind != BindingKind::SelfName {
+                    return *existing;
+                }
+                scope.names.insert(key, binding);
+                return binding;
             }
         }
         scope.names.insert(key, binding);
@@ -1216,10 +1288,12 @@ impl Compiler {
             if let Some(b) = self.resolve(name) {
                 let idx = self.string_const(name);
                 self.emit(Instr::HasWithBinding(idx), line);
+                self.emit(Instr::Dup, line);
                 let to_local = self.emit_jump(Instr::JumpIfFalse, line);
-                self.emit(Instr::GetWithBinding(idx), line);
+                self.emit(Instr::GetResolvedWith(idx), line);
                 let to_end = self.emit_jump(Instr::Jump, line);
                 self.f().builder.patch(to_local);
+                self.emit(Instr::Pop, line);
                 let instr = match (b.storage, b.kind.has_tdz()) {
                     (Storage::Local(i), false) => Instr::GetLocal(i),
                     (Storage::Local(i), true) => Instr::GetLocalChecked(i),
@@ -1233,6 +1307,10 @@ impl Compiler {
                 return;
             }
         }
+        self.emit_lexical_read(name, line, self.in_dynamic_scope());
+    }
+
+    fn emit_lexical_read(&mut self, name: &JsStr, line: u32, dynamic: bool) {
         match self.resolve(name) {
             Some(b) => {
                 let instr = match (b.storage, b.kind.has_tdz()) {
@@ -1247,7 +1325,7 @@ impl Compiler {
             }
             None => {
                 let idx = self.string_const(name);
-                if self.in_dynamic_scope() {
+                if dynamic {
                     self.emit(Instr::GetWithBinding(idx), line);
                 } else {
                     self.emit(Instr::GetGlobal(idx), line);
@@ -1270,6 +1348,7 @@ impl Compiler {
                     let instr = match b.storage {
                         Storage::Local(i) => Instr::SetLocal(i),
                         Storage::Boxed(i) => Instr::SetBox(i),
+                        Storage::Upvalue(i) if b.kind.has_tdz() => Instr::SetUpvalueChecked(i),
                         Storage::Upvalue(i) => Instr::SetUpvalue(i),
                     };
                     self.emit(instr, line);
@@ -1278,6 +1357,16 @@ impl Compiler {
                 }
             }
         }
+        self.emit_lexical_write(name, line, span, self.in_dynamic_scope())
+    }
+
+    fn emit_lexical_write(
+        &mut self,
+        name: &JsStr,
+        line: u32,
+        span: Span,
+        dynamic: bool,
+    ) -> CompileResult<()> {
         match self.resolve(name) {
             Some(b) => {
                 if b.kind == BindingKind::SelfName {
@@ -1303,13 +1392,14 @@ impl Compiler {
                 let instr = match b.storage {
                     Storage::Local(i) => Instr::SetLocal(i),
                     Storage::Boxed(i) => Instr::SetBox(i),
+                    Storage::Upvalue(i) if b.kind.has_tdz() => Instr::SetUpvalueChecked(i),
                     Storage::Upvalue(i) => Instr::SetUpvalue(i),
                 };
                 self.emit(instr, line);
             }
             None => {
                 let idx = self.string_const(name);
-                if self.in_dynamic_scope() {
+                if dynamic {
                     self.emit(Instr::SetWithBinding(idx), line);
                 } else {
                     self.emit(Instr::SetGlobal(idx), line);
@@ -1359,7 +1449,24 @@ impl Compiler {
     /// nearer than the scope object the evaluated code writes into.
     fn shadowed_by_eval_scope(&mut self, name: &JsStr) -> bool {
         if !self.has_direct_eval {
-            return false;
+            if !self.f().outer_with {
+                return false;
+            }
+            // A captured binding can lie outside a with block in the parent.
+            // Do not look through a nearer parameter or a nearer closure local.
+            let key = name_key(name);
+            for parent in self.stack.iter().rev().skip(1) {
+                if parent.in_with {
+                    break;
+                }
+                if parent
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.names.contains_key(&key))
+                {
+                    return false;
+                }
+            }
         }
         matches!(
             self.resolve(name).map(|b| b.storage),
@@ -1371,7 +1478,7 @@ impl Compiler {
     /// rather than straight in the global object: inside a `with`, and in any
     /// function a direct `eval` can add bindings to.
     fn in_dynamic_scope(&self) -> bool {
-        self.has_direct_eval || self.stack.last().map(|f| f.in_with).unwrap_or(false)
+        self.has_direct_eval || self.stack.last().is_some_and(|f| f.in_with || f.outer_with)
     }
 
     fn at_global_top(&self) -> bool {
@@ -1531,12 +1638,31 @@ fn scan_stmt(s: &Stmt, out: &mut HashSet<usize>, inside: bool) {
 
 /// Record every identifier in a nested function's body and parameters.
 fn scan_function(f: &Function, out: &mut HashSet<usize>) {
+    // Reuse the parent's set without losing any entry already contributed
+    // by siblings. A default expression can mention a later parameter.
+    let mut cleanup = [None; 8];
+    let mut overflow = Vec::new();
+    for (i, p) in f.params.iter().enumerate() {
+        if let Pattern::Ident(name) = &p.pattern {
+            let key = name_key(name);
+            if !out.contains(&key) {
+                if let Some(entry) = cleanup.get_mut(i) {
+                    *entry = Some(key)
+                } else {
+                    overflow.push(key)
+                }
+            }
+        }
+    }
     for p in &f.params {
         scan_pattern(&p.pattern, out, true);
     }
     match &f.body {
         FunctionBody::Block(b) => b.iter().for_each(|s| scan_stmt(s, out, true)),
         FunctionBody::Expr(e) => scan_expr(e, out, true),
+    }
+    for key in cleanup.into_iter().flatten().chain(overflow) {
+        out.remove(&key);
     }
 }
 
@@ -1550,18 +1676,10 @@ fn scan_class(c: &Class, out: &mut HashSet<usize>, inside: bool) {
                 scan_property_key(key, out, inside);
                 scan_function(value, out);
             }
-            ClassMember::Field {
-                key,
-                value,
-                is_static,
-            } => {
-                // Both kinds of initialiser run as a method of their own --
-                // an instance field spliced into the constructor, a static
-                // field called with the class as `this` -- so anything either
-                // one names has to be captured. The key stays where it is
-                // written, which for a static field is the enclosing scope.
-                let _ = is_static;
-                scan_property_key(key, out, inside || !*is_static);
+            ClassMember::Field { key, value, .. } => {
+                // Keys execute in the enclosing scope, but both kinds of
+                // initialiser run inside a separate function.
+                scan_property_key(key, out, inside);
                 if let Some(v) = value {
                     scan_expr(v, out, true);
                 }
@@ -1694,6 +1812,7 @@ fn scan_expr(e: &Expr, out: &mut HashSet<usize>, inside: bool) {
             args.iter().for_each(|a| scan_expr(&a.expr, out, inside));
         }
         ExprKind::OptionalChain(e) | ExprKind::Await(e) => scan_expr(e, out, inside),
+        ExprKind::ClassFieldKey(_) | ExprKind::ClassFieldCall(_) => {}
         ExprKind::DefinePrivateField { value, .. } => scan_expr(value, out, inside),
         ExprKind::SuperMember { property } => {
             if let MemberKey::Computed(e) = property {
@@ -1733,13 +1852,19 @@ impl Compiler {
     /// closure the parameter list made.
     fn declare_body_var(&mut self, name: &JsStr) -> Binding {
         let key = name_key(name);
-        let param = self
+        let existing = self
             .f()
             .scopes
             .last()
             .and_then(|s| s.names.get(&key))
-            .copied()
-            .filter(|b| b.kind == BindingKind::Param);
+            .copied();
+        if existing.is_some_and(|b| b.kind == BindingKind::SelfName) {
+            let fresh = self.declare(name, BindingKind::Var);
+            self.emit(Instr::Undefined, 0);
+            self.emit_init(name, 0);
+            return fresh;
+        }
+        let param = existing.filter(|b| b.kind == BindingKind::Param);
         let Some(param) = param.filter(|_| self.f().params_have_expressions) else {
             return self.declare(name, BindingKind::Var);
         };
@@ -1906,6 +2031,7 @@ impl Compiler {
         // Inside a module the top level is the module's own scope, not the
         // global object's.
         self.check_redeclarations(body, function_scope)?;
+        let first_box = self.f().num_boxes;
 
         let global_top = self.at_global_top() && !self.in_module;
         // A `let` or a `class` in an `eval` belongs to the evaluated code and
@@ -2032,6 +2158,11 @@ impl Compiler {
                 declared.push((f, stmt.span, name, outer));
             }
         }
+        // Hoisted functions must capture this entry's cells, even when
+        // their lexical declarations are initialized later in the block.
+        if !function_scope {
+            self.refresh_block_cells(first_box, body.first().map_or(0, |stmt| stmt.span.line));
+        }
         for (f, span, name, outer) in declared {
             self.compile_function_value(f, span, false)?;
             if let Some(outer) = outer {
@@ -2095,6 +2226,25 @@ impl Compiler {
     fn compile_stmt_nested(&mut self, stmt: &Stmt) -> CompileResult<()> {
         let line = stmt.span.line;
         self.current_offset = stmt.span.start;
+        // Iteration statements own a fresh completion value, including if
+        // their body never runs. A naked block instead preserves Empty.
+        if let Some(slot) = self.f().completion_slot {
+            if matches!(
+                &stmt.kind,
+                StmtKind::While { .. }
+                    | StmtKind::DoWhile { .. }
+                    | StmtKind::For { .. }
+                    | StmtKind::ForIn { .. }
+                    | StmtKind::ForOf { .. }
+                    | StmtKind::Switch { .. }
+                    | StmtKind::Try { .. }
+                    | StmtKind::With { .. }
+                    | StmtKind::If { .. }
+            ) {
+                self.emit(Instr::Undefined, line);
+                self.emit(Instr::SetLocal(slot), line);
+            }
+        }
         match &stmt.kind {
             StmtKind::Empty | StmtKind::Debugger => Ok(()),
 
@@ -2132,7 +2282,9 @@ impl Compiler {
                     Some(e) => self.compile_expr(e)?,
                     None => self.emit(Instr::Undefined, line),
                 }
-                self.emit_finally_copies(0)?;
+                // Return follows the live handler chain at run time. This
+                // also unwinds iterators interleaved with explicit finally
+                // blocks, in their original nesting order.
                 self.emit(Instr::Return, line);
                 Ok(())
             }
@@ -2225,6 +2377,7 @@ impl Compiler {
                 }
                 let patch = self.emit_jump(Instr::Jump, line);
                 self.f().pending.push(PendingJump {
+                    span: stmt.span,
                     patch,
                     label: label.clone(),
                     is_continue: false,
@@ -2238,6 +2391,7 @@ impl Compiler {
                 }
                 let patch = self.emit_jump(Instr::Jump, line);
                 self.f().pending.push(PendingJump {
+                    span: stmt.span,
                     patch,
                     label: label.clone(),
                     is_continue: true,
@@ -2246,17 +2400,25 @@ impl Compiler {
             }
 
             StmtKind::Labeled { label, body } => {
-                self.f().pending_labels.push(label.clone());
                 let mark = self.f().pending.len();
+                // Only labels applied directly to an iteration statement
+                // belong to it. A loop inside a labelled block must not
+                // consume the block's break target.
+                let mut target = body.as_ref();
+                while let StmtKind::Labeled { body: next, .. } = &target.kind {
+                    target = next.as_ref();
+                }
                 let is_loop = matches!(
-                    body.kind,
+                    target.kind,
                     StmtKind::While { .. }
                         | StmtKind::DoWhile { .. }
                         | StmtKind::For { .. }
                         | StmtKind::ForIn { .. }
                         | StmtKind::ForOf { .. }
                 );
-                if !is_loop {
+                if is_loop {
+                    self.f().pending_labels.push(label.clone());
+                } else {
                     self.push_breakable(vec![label.clone()], false);
                 }
                 self.compile_stmt(body)?;
@@ -2353,7 +2515,9 @@ impl Compiler {
             kind: StmtKind::DisposeScope { is_async },
         }];
         let finally_patch = self.emit_jump(Instr::PushFinally, line);
-        self.f().finally_stack.push(finalizer);
+        self.f()
+            .finally_stack
+            .push(ExitAction::Statements(finalizer));
         for s in body {
             self.compile_stmt(s)?;
         }
@@ -2410,13 +2574,11 @@ impl Compiler {
         for d in decls {
             match &d.init {
                 Some(init) => {
-                    self.compile_expr(init)?;
-                    // Give an anonymous function the declared name.
-                    if let (Pattern::Ident(name), true) = (&d.pattern, is_anonymous_function(init))
-                    {
-                        let idx = self.string_const(name);
-                        self.emit(Instr::SetFunctionName(idx), line);
-                    }
+                    let name = match &d.pattern {
+                        Pattern::Ident(name) => Some(name),
+                        _ => None,
+                    };
+                    self.compile_named_value(init, name, line)?;
                     // A resource is validated and registered as it is bound, so
                     // that a missing `Symbol.dispose` is caught before the rest
                     // of the block runs.
@@ -2442,6 +2604,97 @@ impl Compiler {
     }
 
     /// Store the value on the stack into a binding pattern, consuming it.
+    // A destructuring reference is evaluated between ToPropertyKey
+    // (for the source) and Get / IteratorStep. The target's own key
+    // is coerced only by PutValue, after any default initializer.
+    fn early_target<'a>(
+        &mut self,
+        p: &'a Pattern,
+        initialising: bool,
+    ) -> Option<(Expr, Option<&'a Expr>)> {
+        if initialising {
+            return None;
+        }
+        let (inner, default) = match p {
+            Pattern::Default { pattern, default } => (pattern.as_ref(), Some(default.as_ref())),
+            _ => (p, None),
+        };
+        let t = match inner {
+            Pattern::Member(e) => (*e).clone(),
+            Pattern::Ident(name) if self.dynamic_reference(name) => Expr {
+                span: Span::default(),
+                kind: ExprKind::Ident(name.clone()),
+            },
+            _ => return None,
+        };
+        (self.ref_width(&t) > 0).then_some((t, default))
+    }
+    // Both element and rest targets evaluate the reference before
+    // advancing. Restore the handle below the reference before storing.
+    fn bind_iterator_reference(
+        &mut self,
+        t: &Expr,
+        default: Option<&Expr>,
+        rest: bool,
+        line: u32,
+    ) -> CompileResult<()> {
+        self.compile_ref(t)?;
+        let w = self.ref_width(t);
+        if w == 1 {
+            self.emit(Instr::Swap, line)
+        } else {
+            self.emit(Instr::Rot3, line);
+            self.emit(Instr::Rot3, line);
+        }
+        if rest {
+            self.emit(Instr::IterRest, line);
+        } else {
+            let empty = self.emit_jump(Instr::IterNext, line);
+            let ready = self.emit_jump(Instr::Jump, line);
+            self.f().builder.patch(empty);
+            self.emit(Instr::Undefined, line);
+            self.f().builder.patch(ready);
+        }
+        self.emit(Instr::Swap, line);
+        self.emit(if w == 1 { Instr::Rot3 } else { Instr::Rot4 }, line);
+        self.bind_reference(t, default, line)
+    }
+
+    fn bind_reference(&mut self, t: &Expr, default: Option<&Expr>, line: u32) -> CompileResult<()> {
+        if let Some(init) = default {
+            self.emit(Instr::Dup, line);
+            self.emit(Instr::Undefined, line);
+            self.emit(Instr::StrictEq, line);
+            let skip = self.emit_jump(Instr::JumpIfFalse, line);
+            self.emit(Instr::Pop, line);
+            self.compile_expr(init)?;
+            if let ExprKind::Ident(name) = &t.kind {
+                if is_anonymous_function(init) {
+                    let idx = self.string_const(name);
+                    self.emit(Instr::SetFunctionName(idx), line);
+                }
+            }
+            self.f().builder.patch(skip);
+        }
+        self.compile_ref_store(t, line, false)
+    }
+    fn bind_key_reference(
+        &mut self,
+        t: &Expr,
+        default: Option<&Expr>,
+        line: u32,
+    ) -> CompileResult<()> {
+        self.compile_ref(t)?;
+        if self.ref_width(t) == 1 {
+            self.emit(Instr::Rot3, line)
+        } else {
+            self.emit(Instr::Rot4, line);
+            self.emit(Instr::Rot4, line)
+        }
+        self.emit(Instr::GetPropDyn, line);
+        self.bind_reference(t, default, line)
+    }
+
     fn bind_pattern(
         &mut self,
         pattern: &Pattern,
@@ -2469,12 +2722,33 @@ impl Compiler {
                 let skip = self.emit_jump(Instr::JumpIfFalse, line);
                 self.emit(Instr::Pop, line);
                 self.compile_expr(default)?;
+                if let (Pattern::Ident(name), true) =
+                    (pattern.as_ref(), is_anonymous_function(default))
+                {
+                    let idx = self.string_const(name);
+                    self.emit(Instr::SetFunctionName(idx), line);
+                }
                 self.f().builder.patch(skip);
                 self.bind_pattern(pattern, initialising, line)
             }
             Pattern::Array { elements, rest } => {
                 self.emit(Instr::IterStart, line);
+                // Keep the original iterator handle below any suspended default
+                // or computed reference. Plain declarations cannot invoke user
+                // code between a successful next and the local store.
+                let needs_close = !initialising
+                    || elements
+                        .iter()
+                        .flatten()
+                        .any(|e| !matches!(e, Pattern::Ident(_)));
+                let cleanup = needs_close.then(|| self.emit_jump(Instr::PushFinally, line));
                 for el in elements {
+                    if let Some((t, d)) =
+                        el.as_ref().and_then(|p| self.early_target(p, initialising))
+                    {
+                        self.bind_iterator_reference(&t, d, false, line)?;
+                        continue;
+                    }
                     let exhausted = self.emit_jump(Instr::IterNext, line);
                     match el {
                         Some(p) => {
@@ -2496,24 +2770,40 @@ impl Compiler {
                     }
                 }
                 if let Some(r) = rest {
-                    // `IterRest` drains the iterator in one step, which keeps the
-                    // iterator handle on top of the stack where `IterNext`
-                    // expects it.
-                    self.emit(Instr::IterRest, line);
-                    self.bind_pattern(r, initialising, line)?;
+                    if let Some((t, d)) = self.early_target(r, initialising) {
+                        self.bind_iterator_reference(&t, d, true, line)?;
+                    } else {
+                        self.emit(Instr::IterRest, line);
+                        self.bind_pattern(r, initialising, line)?;
+                    }
+                }
+                if let Some(cleanup) = cleanup {
+                    self.emit(Instr::PopCatch, line);
+                    let next = self.emit_jump(Instr::Jump, line);
+                    self.f().builder.patch(cleanup);
+                    self.emit(Instr::IterClose, line);
+                    self.emit(Instr::FinallyEnd, line);
+                    self.f().builder.patch(next);
                 }
                 self.emit(Instr::IterClose, line);
                 Ok(())
             }
             Pattern::Object { properties, rest } => {
+                // Check before evaluating computed keys, even for an empty pattern.
+                self.emit(Instr::RequireObjectCoercible, line);
                 match rest {
                     // Without a rest the keys are of no further interest, so
                     // each is read and forgotten.
                     None => {
                         for prop in properties {
                             self.emit(Instr::Dup, line);
-                            self.compile_property_key_load(&prop.key, line)?;
-                            self.bind_pattern(&prop.value, initialising, line)?;
+                            if let Some((t, d)) = self.early_target(&prop.value, initialising) {
+                                self.compile_property_key_to_stack(&prop.key, line)?;
+                                self.bind_key_reference(&t, d, line)?;
+                            } else {
+                                self.compile_property_key_load(&prop.key, line)?;
+                                self.bind_pattern(&prop.value, initialising, line)?;
+                            }
                         }
                         self.emit(Instr::Pop, line);
                     }
@@ -2529,8 +2819,12 @@ impl Compiler {
                             // source key`, so the read consumes one pair and
                             // the other key is left behind.
                             self.emit(Instr::Rot3, line);
-                            self.emit(Instr::GetPropDyn, line);
-                            self.bind_pattern(&prop.value, initialising, line)?;
+                            if let Some((t, d)) = self.early_target(&prop.value, initialising) {
+                                self.bind_key_reference(&t, d, line)?;
+                            } else {
+                                self.emit(Instr::GetPropDyn, line);
+                                self.bind_pattern(&prop.value, initialising, line)?;
+                            }
                             self.emit(Instr::Swap, line);
                         }
                         let taken = u16::try_from(properties.len()).unwrap_or(u16::MAX);
@@ -2603,14 +2897,32 @@ impl Compiler {
     /// Emit a copy of every `finally` block from `depth` up to the innermost,
     /// which is what a jump leaving those regions has to run first.
     fn emit_finally_copies(&mut self, depth: usize) -> CompileResult<()> {
-        let saved: Vec<Vec<Stmt>> = self.f().finally_stack.clone();
+        let saved = self.f().finally_stack.clone();
         // Innermost first, since that is the order the regions are left in.
         for index in (depth..saved.len()).rev() {
             // While a block is being copied it is no longer in scope, so a
             // `return` inside it runs only the blocks *outside* it rather than
             // re-entering itself for ever.
             self.f().finally_stack.truncate(index);
-            let body = saved[index].clone();
+            let body = match &saved[index] {
+                ExitAction::Iteration { close, line } => {
+                    if let Some(awaited) = close {
+                        self.emit(Instr::PopCatch, *line);
+                        self.emit_iter_close(*awaited, *line);
+                    } else {
+                        self.emit_iter_close(false, *line);
+                    }
+                    continue;
+                }
+                ExitAction::Catch(line) => {
+                    self.emit(Instr::PopCatch, *line);
+                    continue;
+                }
+                ExitAction::Statements(body) => {
+                    self.emit(Instr::PopCatch, body.first().map_or(0, |s| s.span.line));
+                    body.clone()
+                }
+            };
             self.push_scope(true);
             self.hoist_declarations(&body, false)?;
             for stmt in &body {
@@ -2662,6 +2974,26 @@ impl Compiler {
         self.f().pending.extend(remaining);
     }
 
+    // Slots are assigned once per function. A block inside a loop can be
+    // entered repeatedly while closures from earlier entries are still live.
+    // Only replace cells declared here, never outer bindings or hoisted vars.
+    fn refresh_block_cells(&mut self, first: u32, line: u32) {
+        let end = self.f().num_boxes;
+        if first < end && self.f().breakables.iter().any(|b| b.is_loop) {
+            for slot in first..end {
+                self.emit(Instr::NewBox(slot as SlotIndex), line);
+            }
+        }
+    }
+
+    fn copy_loop_cells(&mut self, slots: &[SlotIndex], line: u32) {
+        for &slot in slots {
+            self.emit(Instr::GetBox(slot), line);
+            self.emit(Instr::NewBox(slot), line);
+            self.emit(Instr::SetBox(slot), line);
+        }
+    }
+
     fn compile_for(
         &mut self,
         init: Option<&ForInit>,
@@ -2685,9 +3017,11 @@ impl Compiler {
                         VarKind::Const => BindingKind::Const,
                         _ => BindingKind::Let,
                     };
+                    let first_box = self.f().num_boxes;
                     for d in decls {
                         self.declare_pattern(&d.pattern, bk)?;
                     }
+                    self.refresh_block_cells(first_box, line);
                     // Each iteration gets a fresh copy of a captured `let`, so
                     // a closure made in the body sees that iteration's value.
                     per_iteration = self
@@ -2698,7 +3032,16 @@ impl Compiler {
                         .boxed_slots
                         .clone();
                 }
+                let prior_children = self.f().children.len();
                 self.compile_var(*kind, decls, line)?;
+                // CreatePerIterationEnvironment also precedes the first
+                // test. Only an initializer closure or direct eval can
+                // retain the original header bindings at that point.
+                if matches!(kind, VarKind::Let)
+                    && (self.has_direct_eval || prior_children != self.f().children.len())
+                {
+                    self.copy_loop_cells(&per_iteration, line);
+                }
             }
             None => {}
         }
@@ -2719,11 +3062,7 @@ impl Compiler {
         // Re-box the per-iteration bindings before the update runs, so the
         // update sees the new cell and the previous iteration's closures keep
         // the old one.
-        for slot in &per_iteration {
-            self.emit(Instr::GetBox(*slot), line);
-            self.emit(Instr::NewBox(*slot), line);
-            self.emit(Instr::SetBox(*slot), line);
-        }
+        self.copy_loop_cells(&per_iteration, line);
         if let Some(u) = update {
             self.compile_expr(u)?;
             self.emit(Instr::Pop, line);
@@ -2758,7 +3097,20 @@ impl Compiler {
         line: u32,
     ) -> CompileResult<()> {
         let labels = core::mem::take(&mut self.f().pending_labels);
-        self.compile_expr(right)?;
+        // The expression runs in a separate, uninitialized environment.
+        // Closures made here must never see the per-iteration binding.
+        if let ForTarget::Declaration { kind, pattern } = left {
+            if kind.is_lexical() {
+                self.push_scope(true);
+                self.declare_pattern(pattern, BindingKind::Let)?;
+                self.compile_expr(right)?;
+                self.pop_scope();
+            } else {
+                self.compile_expr(right)?;
+            }
+        } else {
+            self.compile_expr(right)?;
+        }
         if is_await {
             self.emit(Instr::IterStartAsync, line);
         } else if is_of {
@@ -2782,6 +3134,10 @@ impl Compiler {
         }
 
         let mark = self.f().pending.len();
+        self.f().finally_stack.push(ExitAction::Iteration {
+            close: close_patch.as_ref().map(|_| is_await),
+            line,
+        });
         self.push_breakable(labels.clone(), true);
         let top = self.f().builder.here();
         let done = if is_await {
@@ -2852,7 +3208,9 @@ impl Compiler {
                     },
                 }];
                 let patch = self.emit_jump(Instr::PushFinally, line);
-                self.f().finally_stack.push(finalizer);
+                self.f()
+                    .finally_stack
+                    .push(ExitAction::Statements(finalizer));
                 self.compile_stmt(body)?;
                 self.f().finally_stack.pop();
                 self.emit(Instr::PopCatch, line);
@@ -2869,6 +3227,7 @@ impl Compiler {
         self.f().builder.patch(done);
         self.pop_breakable();
         self.resolve_loop_jumps(mark, top, &labels);
+        self.f().finally_stack.pop();
         // Leaving the loop closes the iterator, which is a no-op once it has
         // run out on its own.
         match close_patch {
@@ -2883,7 +3242,9 @@ impl Compiler {
                 self.emit(Instr::FinallyEnd, line);
                 self.f().builder.patch(to_end);
             }
-            None => self.emit(Instr::Pop, line),
+            // Release the enumeration table entry and its source as well
+            // as the stack handle, including on a local break.
+            None => self.emit_iter_close(false, line),
         }
         self.pop_scope();
         Ok(())
@@ -2901,6 +3262,10 @@ impl Compiler {
         self.compile_expr(disc)?;
         self.push_scope(true);
 
+        // Hoist the lexical declarations of the whole switch block.
+        let all: Vec<Stmt> = cases.iter().flat_map(|c| c.body.iter().cloned()).collect();
+        self.hoist_declarations(&all, false)?;
+
         // Evaluate each `case` test in order, recording where its body starts.
         let mut body_jumps = Vec::new();
         let mut default_jump = None;
@@ -2910,7 +3275,12 @@ impl Compiler {
                     self.emit(Instr::Dup, line);
                     self.compile_expr(t)?;
                     self.emit(Instr::StrictEq, line);
-                    body_jumps.push(Some(self.emit_jump(Instr::JumpIfTrue, line)));
+                    // Discard the discriminant before executing the body.
+                    // A labelled break or outer continue may bypass its end.
+                    let next = self.emit_jump(Instr::JumpIfFalse, line);
+                    self.emit(Instr::Pop, line);
+                    body_jumps.push(Some(self.emit_jump(Instr::Jump, line)));
+                    self.f().builder.patch(next);
                 }
                 None => {
                     body_jumps.push(None);
@@ -2918,11 +3288,8 @@ impl Compiler {
             }
         }
         // No case matched: go to `default` if there is one, otherwise the end.
+        self.emit(Instr::Pop, line);
         let to_default = self.emit_jump(Instr::Jump, line);
-
-        // Hoist the lexical declarations of the whole switch block.
-        let all: Vec<Stmt> = cases.iter().flat_map(|c| c.body.iter().cloned()).collect();
-        self.hoist_declarations(&all, false)?;
 
         let mut case_starts = Vec::new();
         for (i, case) in cases.iter().enumerate() {
@@ -2949,9 +3316,6 @@ impl Compiler {
 
         self.pop_scope();
         self.pop_breakable();
-        // Discard the discriminant.
-        self.emit(Instr::Pop, line);
-        // `break` in a switch lands here; `continue` belongs to an outer loop.
         let break_target = self.f().builder.here();
         let drained: Vec<PendingJump> = self.f().pending.split_off(mark);
         let mut remaining = Vec::new();
@@ -2987,24 +3351,34 @@ impl Compiler {
         // While the protected region is compiled, a jump out of it must emit a
         // copy of this block first.
         if let Some(f) = finalizer {
-            self.f().finally_stack.push(f.clone());
+            self.f()
+                .finally_stack
+                .push(ExitAction::Statements(f.clone()));
         }
 
         if let Some(h) = handler {
             let catch_patch = self.emit_jump(Instr::PushCatch, line);
+            self.f().finally_stack.push(ExitAction::Catch(line));
             self.push_scope(true);
             self.hoist_declarations(block, false)?;
             self.compile_body(block, line)?;
             self.pop_scope();
             self.emit(Instr::PopCatch, line);
+            self.f().finally_stack.pop();
             let to_end = self.emit_jump(Instr::Jump, line);
 
             // The handler starts with the thrown value on the stack.
             self.f().builder.patch(catch_patch);
+            if let Some(slot) = self.f().completion_slot {
+                self.emit(Instr::Undefined, line);
+                self.emit(Instr::SetLocal(slot), line);
+            }
             self.push_scope(true);
             match &h.param {
                 Some(p) => {
+                    let first_box = self.f().num_boxes;
                     self.declare_pattern(p, BindingKind::Let)?;
+                    self.refresh_block_cells(first_box, line);
                     let mut names = Vec::new();
                     pattern_binding_names(p, &mut names);
                     let keys = names.iter().map(name_key).collect();
@@ -3048,11 +3422,27 @@ impl Compiler {
 
             // The normal path runs the same statements and falls through.
             self.f().builder.patch(to_normal);
+            // A normally completed finally does not replace the try or
+            // catch result. Keep the slot active for abrupt exits.
+            let completion = self.f().completion_slot;
+            let saved = self.f().num_locals as SlotIndex;
+            if let Some(slot) = completion {
+                self.f().num_locals += 1;
+                self.emit(Instr::GetLocal(slot), line);
+                self.emit(Instr::SetLocal(saved), line);
+                self.emit(Instr::Undefined, line);
+                self.emit(Instr::SetLocal(slot), line);
+            }
             self.push_scope(true);
+            self.hoist_declarations(f, false)?;
             for s in f {
                 self.compile_stmt(s)?;
             }
             self.pop_scope();
+            if let Some(slot) = completion {
+                self.emit(Instr::GetLocal(saved), line);
+                self.emit(Instr::SetLocal(slot), line);
+            }
         }
         Ok(())
     }
@@ -3360,190 +3750,34 @@ fn key_is_constructor(key: &PropertyKey) -> bool {
     }
 }
 
-/// True when a constructor body begins with `super(...)`.
-fn starts_with_super_call(body: &[Stmt]) -> bool {
-    matches!(
-        body.first().map(|s| &s.kind),
-        Some(StmtKind::Expr(Expr {
-            kind: ExprKind::SuperCall(_),
-            ..
-        }))
-    )
-}
-
-/// Every `#name` a class body mentions, in first-seen order.
+/// Only declarations introduce private names. A use inside a nested
+/// class can capture a private binding of an enclosing class.
 fn collect_private_names(c: &Class, out: &mut Vec<JsStr>) {
-    let push = |n: &JsStr, out: &mut Vec<JsStr>| {
-        if !out.iter().any(|e| e.equals(n)) {
-            out.push(n.clone());
+    for member in &c.members {
+        let (ClassMember::Method {
+            key: PropertyKey::Private(name),
+            ..
         }
-    };
-    for m in &c.members {
-        match m {
-            ClassMember::Method { key, value, .. } => {
-                if let PropertyKey::Private(n) = key {
-                    push(n, out);
-                }
-                collect_private_uses_in_function(value, out);
-            }
-            ClassMember::Field { key, value, .. } => {
-                if let PropertyKey::Private(n) = key {
-                    push(n, out);
-                }
-                if let Some(v) = value {
-                    collect_private_uses(v, out);
-                }
-            }
-            ClassMember::StaticBlock(b) => {
-                for s in b {
-                    collect_private_uses_in_stmt(s, out);
-                }
-            }
+        | ClassMember::Field {
+            key: PropertyKey::Private(name),
+            ..
+        }) = member
+        else {
+            continue;
+        };
+        if !out.iter().any(|n| n.equals(name)) {
+            out.push(name.clone());
         }
-    }
-}
-
-fn collect_private_uses_in_function(f: &Function, out: &mut Vec<JsStr>) {
-    match &f.body {
-        FunctionBody::Block(b) => {
-            for s in b {
-                collect_private_uses_in_stmt(s, out);
-            }
-        }
-        FunctionBody::Expr(e) => collect_private_uses(e, out),
-    }
-}
-
-fn collect_private_uses_in_stmt(s: &Stmt, out: &mut Vec<JsStr>) {
-    // A shallow walk is enough: a `#name` used in a nested class belongs to
-    // that class, and one used here must be declared here.
-    let mut exprs: Vec<&Expr> = Vec::new();
-    match &s.kind {
-        StmtKind::Expr(e) | StmtKind::Throw(e) => exprs.push(e),
-        StmtKind::Return(Some(e)) => exprs.push(e),
-        StmtKind::Block(b) => {
-            for s in b {
-                collect_private_uses_in_stmt(s, out);
-            }
-        }
-        StmtKind::If {
-            test,
-            consequent,
-            alternate,
-        } => {
-            exprs.push(test);
-            collect_private_uses_in_stmt(consequent, out);
-            if let Some(a) = alternate {
-                collect_private_uses_in_stmt(a, out);
-            }
-        }
-        StmtKind::While { test, body } => {
-            exprs.push(test);
-            collect_private_uses_in_stmt(body, out);
-        }
-        StmtKind::For { body, .. }
-        | StmtKind::ForIn { body, .. }
-        | StmtKind::ForOf { body, .. }
-        | StmtKind::DoWhile { body, .. }
-        | StmtKind::Labeled { body, .. } => collect_private_uses_in_stmt(body, out),
-        StmtKind::Var { decls, .. } => {
-            for d in decls {
-                if let Some(i) = &d.init {
-                    exprs.push(i);
-                }
-            }
-        }
-        StmtKind::Try {
-            block,
-            handler,
-            finalizer,
-        } => {
-            for s in block {
-                collect_private_uses_in_stmt(s, out);
-            }
-            if let Some(h) = handler {
-                for s in &h.body {
-                    collect_private_uses_in_stmt(s, out);
-                }
-            }
-            if let Some(f) = finalizer {
-                for s in f {
-                    collect_private_uses_in_stmt(s, out);
-                }
-            }
-        }
-        _ => {}
-    }
-    for e in exprs {
-        collect_private_uses(e, out);
-    }
-}
-
-fn collect_private_uses(e: &Expr, out: &mut Vec<JsStr>) {
-    let push = |n: &JsStr, out: &mut Vec<JsStr>| {
-        if !out.iter().any(|x| x.equals(n)) {
-            out.push(n.clone());
-        }
-    };
-    match &e.kind {
-        ExprKind::PrivateName(n) => push(n, out),
-        ExprKind::Member {
-            object, property, ..
-        } => {
-            collect_private_uses(object, out);
-            if let MemberKey::Private(n) = property {
-                push(n, out);
-            }
-            if let MemberKey::Computed(k) = property {
-                collect_private_uses(k, out);
-            }
-        }
-        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-            collect_private_uses(left, out);
-            collect_private_uses(right, out);
-        }
-        ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } => {
-            collect_private_uses(arg, out)
-        }
-        ExprKind::Assign { target, value, .. } => {
-            if let AssignTarget::Simple(t) = &**target {
-                collect_private_uses(t, out);
-            }
-            collect_private_uses(value, out);
-        }
-        ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } => {
-            collect_private_uses(callee, out);
-            for a in args {
-                collect_private_uses(&a.expr, out);
-            }
-        }
-        ExprKind::Conditional {
-            test,
-            consequent,
-            alternate,
-        } => {
-            collect_private_uses(test, out);
-            collect_private_uses(consequent, out);
-            collect_private_uses(alternate, out);
-        }
-        ExprKind::Sequence(items) => {
-            for i in items {
-                collect_private_uses(i, out);
-            }
-        }
-        ExprKind::OptionalChain(inner) | ExprKind::Await(inner) => collect_private_uses(inner, out),
-        ExprKind::DefinePrivateField { name, value } => {
-            if !out.iter().any(|x| x.equals(name)) {
-                out.push(name.clone());
-            }
-            collect_private_uses(value, out);
-        }
-        _ => {}
     }
 }
 
 /// Build the `this.key = init` statement that an instance field compiles to.
-fn field_init_stmt(key: &PropertyKey, value: &Option<Expr>, span: Span) -> Stmt {
+fn field_init_stmt(
+    key: &PropertyKey,
+    value: &Option<Expr>,
+    span: Span,
+    computed: Option<&JsStr>,
+) -> Stmt {
     // A private field is installed, not assigned.
     if let PropertyKey::Private(name) = key {
         let init = value.clone().unwrap_or(Expr {
@@ -3561,6 +3795,7 @@ fn field_init_stmt(key: &PropertyKey, value: &Option<Expr>, span: Span) -> Stmt 
             kind: StmtKind::Expr(Expr {
                 span,
                 kind: ExprKind::DefinePrivateField {
+                    kind: PropertyKind::Init,
                     name: name.clone(),
                     value: Box::new(init),
                 },
@@ -3578,7 +3813,10 @@ fn field_init_stmt(key: &PropertyKey, value: &Option<Expr>, span: Span) -> Stmt 
         PropertyKey::Number(n) => MemberKey::Static(crate::string::JsString::from_str(
             &crate::num::dtoa::number_to_string(*n),
         )),
-        PropertyKey::Computed(e) => MemberKey::Computed(Box::new((**e).clone())),
+        PropertyKey::Computed(_) => MemberKey::Computed(Box::new(Expr {
+            span,
+            kind: ExprKind::ClassFieldKey(computed.expect("computed field slot").clone()),
+        })),
     };
     let target = Expr {
         span,
@@ -3670,20 +3908,43 @@ impl Compiler {
                 let idx = self.string_const(s);
                 self.emit(Instr::Const(idx), line);
             }
-            ExprKind::Ident(name) => self.emit_load(name, line),
+            ExprKind::Ident(name) => {
+                if self.f().in_initializer && name.equals(&self.intern.intern("arguments")) {
+                    return self.error("arguments in a class field initializer", e.span);
+                }
+                self.emit_load(name, line);
+            }
+            ExprKind::ClassFieldKey(slot) => self.emit_lexical_read(slot, line, false),
+            ExprKind::ClassFieldCall(slot) => {
+                self.emit(Instr::This, line);
+                self.emit_lexical_read(slot, line, false);
+                self.emit(Instr::CallMethod(0), line);
+            }
             ExprKind::This => {
                 self.emit(Instr::This, line);
             }
-            ExprKind::DefinePrivateField { name, value } => {
+            ExprKind::DefinePrivateField { name, value, kind } => {
                 // Stack: object, private name, value -- then `DefinePrivate`
                 // consumes the last two and leaves the object.
                 self.emit(Instr::This, line);
-                let binding = self.private_binding_name(name);
-                self.emit_load(&binding, line);
+                self.emit_private_load(name, line)?;
                 self.compile_expr(value)?;
-                self.emit(Instr::DefinePrivate, line);
+                let op = match kind {
+                    PropertyKind::Get | PropertyKind::Set => Instr::DefineClassAccessorDyn {
+                        is_getter: *kind == PropertyKind::Get,
+                    },
+                    _ => Instr::DefinePrivate {
+                        method: *kind == PropertyKind::Method,
+                    },
+                };
+                self.emit(op, line);
             }
-            ExprKind::MetaProperty(MetaProperty::NewTarget) => self.emit(Instr::NewTarget, line),
+            ExprKind::MetaProperty(MetaProperty::NewTarget) => {
+                if !self.f().allows_new_target {
+                    return self.error("new.target outside a function", e.span);
+                }
+                self.emit(Instr::NewTarget, line);
+            }
             ExprKind::MetaProperty(MetaProperty::ImportMeta) => self.emit(Instr::ImportMeta, line),
 
             ExprKind::Array(elements) => {
@@ -3752,8 +4013,7 @@ impl Compiler {
                 if *op == BinaryOp::In {
                     if let ExprKind::PrivateName(name) = &left.kind {
                         self.compile_expr(right)?;
-                        let binding = self.private_binding_name(name);
-                        self.emit_load(&binding, line);
+                        self.emit_private_load(name, line)?;
                         self.emit(Instr::HasPrivate, line);
                         return Ok(());
                     }
@@ -3823,7 +4083,7 @@ impl Compiler {
             }
 
             ExprKind::Assign { op, target, value } => {
-                self.compile_assign(*op, target, value, line)?
+                self.compile_assign(*op, target, value, line, e.span.start)?
             }
 
             ExprKind::Member {
@@ -3918,7 +4178,11 @@ impl Compiler {
                     Some(a) => self.compile_expr(a)?,
                     None => self.emit(Instr::Undefined, line),
                 }
-                if *delegate {
+                if *delegate && !self.f().kind.is_async() {
+                    self.emit(Instr::DelegateStart, line);
+                    self.emit(Instr::Undefined, line);
+                    self.emit(Instr::DelegateStep, line);
+                } else if *delegate {
                     // `yield*` drives an inner iterator, forwarding each of its
                     // values outwards and taking its return value as the result.
                     self.emit(Instr::IterStart, line);
@@ -3964,15 +4228,27 @@ impl Compiler {
                     }
                     self.emit(Instr::SuperCall(args.len() as u16), line);
                 }
-                // A super call is a statement-level expression whose value is
-                // `undefined`.
-                self.emit(Instr::Undefined, line);
+                // Binding precedes field initialization. A throwing or
+                // repeated super() never reaches this code. An arrow uses
+                // its enclosing constructor's lexical initializer.
+                self.emit(Instr::This, line);
+                if let Some(slot) = self
+                    .stack
+                    .iter()
+                    .rev()
+                    .find(|f| !f.is_arrow)
+                    .and_then(|f| f.super_initializer.clone())
+                {
+                    self.emit(Instr::Dup, line);
+                    self.emit_lexical_read(&slot, line, false);
+                    self.emit(Instr::CallMethod(0), line);
+                    self.emit(Instr::Pop, line);
+                }
             }
             ExprKind::PrivateName(name) => {
                 // Only reachable as the left operand of `in`, which the binary
                 // case rewrites; on its own it is a syntax error.
-                let binding = self.private_binding_name(name);
-                self.emit_load(&binding, line);
+                self.emit_private_load(name, line)?;
             }
             ExprKind::ImportCall { specifier, options } => {
                 self.compile_expr(specifier)?;
@@ -3990,6 +4266,29 @@ impl Compiler {
         match op {
             UnaryOp::Delete => {
                 match &arg.kind {
+                    ExprKind::Ident(name) => {
+                        // Delete the reference without reading it (a getter
+                        // or an unresolvable identifier must not be evaluated).
+                        let key = self.string_const(name);
+                        let mut finish = None;
+                        if self.in_dynamic_scope() || self.f().in_with {
+                            self.emit(Instr::HasWithBinding(key), line);
+                            self.emit(Instr::Dup, line);
+                            let outer = self.emit_jump(Instr::JumpIfFalse, line);
+                            self.emit(Instr::DeleteProp(key), line);
+                            finish = Some(self.emit_jump(Instr::Jump, line));
+                            self.f().builder.patch(outer);
+                            self.emit(Instr::Pop, line);
+                        }
+                        if self.resolve(name).is_some() {
+                            self.emit(Instr::False, line)
+                        } else {
+                            self.emit(Instr::DeleteGlobalBinding(key), line)
+                        }
+                        if let Some(end) = finish {
+                            self.f().builder.patch(end);
+                        }
+                    }
                     ExprKind::Member {
                         object, property, ..
                     } => {
@@ -4020,12 +4319,11 @@ impl Compiler {
                             .string_const(&self.intern.intern("cannot delete a 'super' property"));
                         self.emit(Instr::ThrowReference(idx), line);
                     }
-                    // `delete x` on a binding is false in sloppy mode (and a
-                    // syntax error in strict, rejected by the parser).
+                    // A non-reference operand is evaluated for effects.
                     _ => {
                         self.compile_expr(arg)?;
                         self.emit(Instr::Pop, line);
-                        self.emit(Instr::False, line);
+                        self.emit(Instr::True, line);
                     }
                 }
                 return Ok(());
@@ -4034,6 +4332,9 @@ impl Compiler {
                 // `typeof undeclared` must not throw, so an identifier operand
                 // reads through the non-throwing global accessor.
                 if let ExprKind::Ident(name) = &arg.kind {
+                    if self.f().in_initializer && name.equals(&self.intern.intern("arguments")) {
+                        return self.error("arguments in a class field initializer", arg.span);
+                    }
                     if self.resolve(name).is_none() {
                         let idx = self.string_const(name);
                         if self.in_dynamic_scope() {
@@ -4042,10 +4343,12 @@ impl Compiler {
                             // scope chain is asked before the global -- and
                             // only asked, since `typeof` must not throw.
                             self.emit(Instr::HasWithBinding(idx), line);
+                            self.emit(Instr::Dup, line);
                             let to_global = self.emit_jump(Instr::JumpIfFalse, line);
-                            self.emit(Instr::GetWithBinding(idx), line);
+                            self.emit(Instr::GetResolvedWith(idx), line);
                             let to_end = self.emit_jump(Instr::Jump, line);
                             self.f().builder.patch(to_global);
+                            self.emit(Instr::Pop, line);
                             self.emit(Instr::GetGlobalOrUndefined(idx), line);
                             self.f().builder.patch(to_end);
                         } else {
@@ -4083,12 +4386,12 @@ impl Compiler {
         // `x++` has to yield the numeric value of the operand *before* the
         // update, which is `ToNumeric(old)` rather than `old` itself.
         match &arg.kind {
-            ExprKind::Ident(name) => {
+            ExprKind::Ident(name) if !self.dynamic_reference(name) => {
                 // Postfix keeps a copy of the old value beneath the new one;
                 // prefix keeps a copy of the new one. Either way the store
                 // consumes the top and the survivor is the result.
                 self.emit_load(name, line);
-                self.emit(Instr::ToNumber, line);
+                self.emit(Instr::ToNumeric, line);
                 if !prefix {
                     self.emit(Instr::Dup, line);
                 }
@@ -4099,10 +4402,10 @@ impl Compiler {
                 self.emit_store(name, line, arg.span)?;
                 Ok(())
             }
-            ExprKind::Member { .. } | ExprKind::SuperMember { .. } => {
+            ExprKind::Ident(_) | ExprKind::Member { .. } | ExprKind::SuperMember { .. } => {
                 self.compile_ref(arg)?;
                 self.compile_ref_load(arg, line)?;
-                self.emit(Instr::ToNumber, line);
+                self.emit(Instr::ToNumeric, line);
                 if prefix {
                     // The result is the stepped value, which the store leaves.
                     self.emit(Instr::Step(increment), line);
@@ -4111,7 +4414,7 @@ impl Compiler {
                     // The result is the value from before the step, so a copy
                     // of it goes underneath the reference and stays there.
                     self.emit(Instr::Dup, line);
-                    match Self::ref_width(arg) {
+                    match self.ref_width(arg) {
                         0 => {}
                         1 => self.emit(Instr::Rot3, line),
                         _ => self.emit(Instr::Rot4, line),
@@ -4138,8 +4441,7 @@ impl Compiler {
             MemberKey::Private(n) => {
                 // The private name is a value in scope; reading through it
                 // throws when the object does not carry the field.
-                let binding = self.private_binding_name(n);
-                self.emit_load(&binding, line);
+                self.emit_private_load(n, line)?;
                 self.emit(Instr::GetPrivate, line);
             }
         }
@@ -4153,8 +4455,7 @@ impl Compiler {
             MemberKey::Private(n) => {
                 // `SetPrivate` wants `object, name, value`; the stack holds
                 // `object, value`, so the name is pushed and swapped under it.
-                let binding = self.private_binding_name(n);
-                self.emit_load(&binding, line);
+                self.emit_private_load(n, line)?;
                 self.emit(Instr::Swap, line);
                 self.emit(Instr::SetPrivate, line);
             }
@@ -4196,7 +4497,12 @@ impl Compiler {
         target: &AssignTarget,
         value: &Expr,
         line: u32,
+        start: u32,
     ) -> CompileResult<()> {
+        // A parenthesized identifier is a reference, but not an IdentifierRef
+        // for anonymous function name inference. Its span starts after the cover.
+        let infer = matches!(target, AssignTarget::Simple(t) if t.span.start==start)
+            && is_anonymous_function(value);
         if let Some(logical) = op.logical() {
             // `a ||= b` only assigns when the short circuit does not fire.
             let AssignTarget::Simple(t) = target else {
@@ -4208,9 +4514,25 @@ impl Compiler {
                 LogicalOp::Or => self.emit_jump(Instr::JumpIfTrueKeep, line),
                 LogicalOp::Coalesce => self.emit_jump(Instr::JumpIfNotNullishKeep, line),
             };
-            self.compile_expr(value)?;
+            let name = match &t.kind {
+                ExprKind::Ident(name) if infer => Some(name),
+                _ => None,
+            };
+            self.compile_named_value(value, name, line)?;
             self.compile_write_target(t, line)?;
-            self.f().builder.patch(patch);
+            // A skipped assignment still has a reference beneath the result.
+            let width = self.ref_width(t);
+            if width == 0 {
+                self.f().builder.patch(patch);
+            } else {
+                let end = self.emit_jump(Instr::Jump, line);
+                self.f().builder.patch(patch);
+                for _ in 0..width {
+                    self.emit(Instr::Swap, line);
+                    self.emit(Instr::Pop, line);
+                }
+                self.f().builder.patch(end);
+            }
             return Ok(());
         }
 
@@ -4247,17 +4569,16 @@ impl Compiler {
                 if let AssignTarget::Simple(t) = target {
                     self.compile_ref(t)?;
                 }
-                self.compile_expr(value)?;
+                let name = match target {
+                    AssignTarget::Simple(t) if infer => match &t.kind {
+                        ExprKind::Ident(name) => Some(name),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.compile_named_value(value, name, line)?;
                 match target {
-                    AssignTarget::Simple(t) => {
-                        if let (ExprKind::Ident(name), true) =
-                            (&t.kind, is_anonymous_function(value))
-                        {
-                            let idx = self.string_const(name);
-                            self.emit(Instr::SetFunctionName(idx), line);
-                        }
-                        self.compile_write_target(t, line)
-                    }
+                    AssignTarget::Simple(t) => self.compile_write_target(t, line),
                     AssignTarget::Pattern(p) => {
                         // The assignment's own value is the right-hand side, so
                         // keep a copy for the expression result.
@@ -4332,7 +4653,11 @@ impl Compiler {
             }
         }
         let index = self.f().eval_scopes.len() as ConstIndex;
+        let allows_new_target = self.f().allows_new_target;
+        let in_initializer = self.f().in_initializer;
         self.f().eval_scopes.push(crate::bytecode::EvalScope {
+            allows_new_target,
+            in_initializer,
             bindings: out,
             lexicals,
             in_parameters,
@@ -4351,8 +4676,23 @@ impl Compiler {
     /// They are evaluated here, before the value, because that is the order the
     /// language specifies, and once, because evaluating a key twice would run
     /// its side effects twice.
+    fn dynamic_reference(&mut self, name: &JsStr) -> bool {
+        self.f().in_with
+            || (self.in_dynamic_scope()
+                && matches!(
+                    self.resolve(name).map(|b| b.storage),
+                    None | Some(Storage::Upvalue(_))
+                ))
+    }
+
     fn compile_ref(&mut self, t: &Expr) -> CompileResult<()> {
         match &t.kind {
+            ExprKind::Ident(name) if self.dynamic_reference(name) => {
+                // Save the actual environment object (or the lexical sentinel)
+                // before any getter, conversion or RHS can change the chain.
+                let idx = self.string_const(name);
+                self.emit(Instr::HasWithBinding(idx), t.span.line);
+            }
             ExprKind::Member {
                 object, property, ..
             } => {
@@ -4371,8 +4711,9 @@ impl Compiler {
     }
 
     /// How many stack slots [`Self::compile_ref`] left behind.
-    fn ref_width(t: &Expr) -> usize {
+    fn ref_width(&mut self, t: &Expr) -> usize {
         match &t.kind {
+            ExprKind::Ident(name) if self.dynamic_reference(name) => 1,
             ExprKind::Member { property, .. } => match property {
                 MemberKey::Computed(_) => 2,
                 _ => 1,
@@ -4388,6 +4729,18 @@ impl Compiler {
     /// reference beneath it for the store that follows.
     fn compile_ref_load(&mut self, t: &Expr, line: u32) -> CompileResult<()> {
         match &t.kind {
+            ExprKind::Ident(name) if self.dynamic_reference(name) => {
+                let idx = self.string_const(name);
+                self.emit(Instr::Dup, line);
+                let lexical = self.emit_jump(Instr::JumpIfFalse, line);
+                self.emit(Instr::Dup, line);
+                self.emit(Instr::GetProp(idx), line);
+                let done = self.emit_jump(Instr::Jump, line);
+                self.f().builder.patch(lexical);
+                self.emit_lexical_read(name, line, false);
+                self.f().builder.patch(done);
+                Ok(())
+            }
             ExprKind::Ident(name) => {
                 self.emit_load(name, line);
                 Ok(())
@@ -4400,15 +4753,14 @@ impl Compiler {
                         self.emit(Instr::GetProp(idx), line);
                     }
                     MemberKey::Computed(_) => {
-                        self.emit(Instr::Dup2, line);
+                        self.emit(Instr::DupReference, line);
                         self.emit(Instr::GetPropDyn, line);
                     }
                     MemberKey::Private(n) => {
                         // The name is a binding, so reading it again at the
                         // store costs nothing and has no side effects.
-                        let binding = self.private_binding_name(n);
                         self.emit(Instr::Dup, line);
-                        self.emit_load(&binding, line);
+                        self.emit_private_load(n, line)?;
                         self.emit(Instr::GetPrivate, line);
                     }
                 }
@@ -4443,6 +4795,23 @@ impl Compiler {
     /// assignment expression needs and a `++` statement does not.
     fn compile_ref_store(&mut self, t: &Expr, line: u32, keep: bool) -> CompileResult<()> {
         match &t.kind {
+            ExprKind::Ident(name) if self.dynamic_reference(name) => {
+                let idx = self.string_const(name);
+                if keep {
+                    self.emit(Instr::Dup, line);
+                    self.emit(Instr::Rot3, line);
+                }
+                self.emit(Instr::Swap, line);
+                self.emit(Instr::Dup, line);
+                let lexical = self.emit_jump(Instr::JumpIfFalse, line);
+                self.emit(Instr::SetResolvedWith(idx), line);
+                let done = self.emit_jump(Instr::Jump, line);
+                self.f().builder.patch(lexical);
+                self.emit(Instr::Pop, line);
+                self.emit_lexical_write(name, line, t.span, false)?;
+                self.f().builder.patch(done);
+                Ok(())
+            }
             ExprKind::Ident(name) => {
                 if keep {
                     self.emit(Instr::Dup, line);
@@ -4475,8 +4844,7 @@ impl Compiler {
                             self.emit(Instr::Dup, line);
                             self.emit(Instr::Rot3, line);
                         }
-                        let binding = self.private_binding_name(n);
-                        self.emit_load(&binding, line);
+                        self.emit_private_load(n, line)?;
                         self.emit(Instr::Swap, line);
                         self.emit(Instr::SetPrivate, line);
                     }
@@ -4547,49 +4915,57 @@ impl Compiler {
 
         // `(a?.b)()` ends the chain at the parentheses but keeps the reference,
         // so the call still has `a` as its receiver.
-        if !spread {
-            if let ExprKind::OptionalChain(inner) = &callee.kind {
-                if let ExprKind::Member {
-                    object,
-                    property,
-                    optional,
-                } = &inner.kind
-                {
-                    let mut shorts = Vec::new();
-                    self.compile_chain_link(object, &mut shorts)?;
-                    if *optional {
-                        shorts.push(self.emit_jump(Instr::JumpIfNullishKeep, line));
-                    }
-                    self.emit(Instr::Dup, line);
-                    self.compile_member_load(property, line)?;
-                    let to_args = self.emit_jump(Instr::Jump, line);
-                    // A short circuit leaves the nullish base as the receiver
-                    // and `undefined` as the callee, which the call rejects.
-                    for p in shorts {
-                        self.f().builder.patch(p);
-                    }
-                    self.emit(Instr::Undefined, line);
-                    self.f().builder.patch(to_args);
-                    for a in args {
-                        self.compile_expr(&a.expr)?;
-                    }
-                    self.emit(Instr::CallMethod(args.len() as u16), line);
+        if let ExprKind::OptionalChain(inner) = &callee.kind {
+            if let ExprKind::Member {
+                object,
+                property,
+                optional,
+            } = &inner.kind
+            {
+                let mut shorts = Vec::new();
+                self.compile_chain_link(object, &mut shorts)?;
+                if *optional {
+                    shorts.push(self.emit_jump(Instr::JumpIfNullishKeep, line));
+                }
+                self.emit(Instr::Dup, line);
+                self.compile_member_load(property, line)?;
+                let to_args = self.emit_jump(Instr::Jump, line);
+                // A short circuit leaves the nullish base as the receiver
+                // and `undefined` as the callee, which the call rejects.
+                for p in shorts {
+                    self.f().builder.patch(p);
+                }
+                self.emit(Instr::Undefined, line);
+                self.f().builder.patch(to_args);
+                if spread {
+                    self.compile_spread_args(args, line)?;
+                    self.emit(Instr::CallMethodSpread, line);
                     return Ok(());
                 }
+                for a in args {
+                    self.compile_expr(&a.expr)?;
+                }
+                self.emit(Instr::CallMethod(args.len() as u16), line);
+                return Ok(());
             }
         }
 
         // A call to the bare name `eval` is a *direct* eval: the evaluated code
         // runs in this scope, so the scope it can see travels with the call.
-        if !spread && self.is_direct_eval(callee) {
+        if self.is_direct_eval(callee) {
             self.emit_load(&self.intern.intern("eval"), line);
-            for a in args {
-                self.compile_expr(&a.expr)?;
+            if spread {
+                self.compile_spread_args(args, line)?;
+            } else {
+                for a in args {
+                    self.compile_expr(&a.expr)?;
+                }
             }
             let scope = self.capture_eval_scope();
             self.emit(
                 Instr::DirectEval {
                     scope,
+                    spread,
                     argc: args.len() as u16,
                 },
                 line,
@@ -4641,16 +5017,27 @@ impl Compiler {
         // the receiver, which is the one place `with` changes `this`.
         if self.f().in_with {
             if let ExprKind::Ident(name) = &callee.kind {
-                if self.resolve(name).is_none() {
-                    let idx = self.string_const(name);
-                    self.emit(Instr::HasWithBinding(idx), line);
-                    self.emit(Instr::GetWithBinding(idx), line);
+                let idx = self.string_const(name);
+                self.emit(Instr::HasWithBinding(idx), line);
+                self.emit(Instr::Dup, line);
+                let local = self.emit_jump(Instr::JumpIfFalse, line);
+                self.emit(Instr::Dup, line);
+                self.emit(Instr::GetResolvedWith(idx), line);
+                let end = self.emit_jump(Instr::Jump, line);
+                self.f().builder.patch(local);
+                // The unresolved receiver is undefined, retained for the call.
+                self.emit_lexical_read(name, line, false);
+                self.f().builder.patch(end);
+                if spread {
+                    self.compile_spread_args(args, line)?;
+                    self.emit(Instr::CallMethodSpread, line);
+                } else {
                     for a in args {
                         self.compile_expr(&a.expr)?;
                     }
                     self.emit(Instr::CallMethod(args.len() as u16), line);
-                    return Ok(());
                 }
+                return Ok(());
             }
         }
 
@@ -4770,43 +5157,86 @@ impl Compiler {
                 args,
                 optional,
             } => {
+                let reference = match &callee.kind {
+                    ExprKind::OptionalChain(inner) if *optional => &inner.kind,
+                    kind => kind,
+                };
+                let method = match reference {
+                    ExprKind::Member {
+                        object,
+                        property,
+                        optional: guard,
+                    } => {
+                        self.compile_chain_link(object, shorts)?;
+                        if *guard {
+                            shorts.push(self.emit_jump(Instr::JumpIfNullishKeep, line));
+                        }
+                        self.emit(Instr::Dup, line);
+                        self.compile_member_load(property, line)?;
+                        true
+                    }
+                    ExprKind::SuperMember { .. } => {
+                        self.emit(Instr::This, line);
+                        self.compile_expr(callee)?;
+                        true
+                    }
+                    _ => {
+                        self.compile_chain_link(callee, shorts)?;
+                        false
+                    }
+                };
                 if *optional {
-                    self.compile_chain_link(callee, shorts)?;
-                    shorts.push(self.emit_jump(Instr::JumpIfNullishKeep, line));
-                    for a in args {
-                        self.compile_expr(&a.expr)?;
+                    if method {
+                        // On a nullish call discard the function, leaving only
+                        // the receiver for the shared short-circuit epilogue.
+                        let invoke = self.emit_jump(Instr::JumpIfNotNullishKeep, line);
+                        shorts.push(self.emit_jump(Instr::Jump, line));
+                        self.f().builder.patch(invoke);
+                    } else {
+                        shorts.push(self.emit_jump(Instr::JumpIfNullishKeep, line));
                     }
-                    self.emit(Instr::Call(args.len() as u16), line);
-                    Ok(())
-                } else if let ExprKind::Member {
-                    object, property, ..
-                } = &callee.kind
-                {
-                    // A non-optional call inside a chain still needs the
-                    // receiver, and the object may itself short-circuit.
-                    self.compile_chain_link(object, shorts)?;
-                    self.emit(Instr::Dup, line);
-                    self.compile_member_load(property, line)?;
-                    for a in args {
-                        self.compile_expr(&a.expr)?;
-                    }
-                    self.emit(Instr::CallMethod(args.len() as u16), line);
-                    Ok(())
-                } else {
-                    self.compile_chain_link(callee, shorts)?;
-                    for a in args {
-                        self.compile_expr(&a.expr)?;
-                    }
-                    self.emit(Instr::Call(args.len() as u16), line);
-                    Ok(())
                 }
+                if args.iter().any(|a| a.spread) {
+                    self.compile_spread_args(args, line)?;
+                    self.emit(
+                        if method {
+                            Instr::CallMethodSpread
+                        } else {
+                            Instr::CallSpread
+                        },
+                        line,
+                    );
+                } else {
+                    for a in args {
+                        self.compile_expr(&a.expr)?;
+                    }
+                    let n = args.len() as u16;
+                    self.emit(
+                        if method {
+                            Instr::CallMethod(n)
+                        } else {
+                            Instr::Call(n)
+                        },
+                        line,
+                    );
+                }
+                Ok(())
             }
             _ => self.compile_expr(e),
         }
     }
 
     fn compile_object_literal(&mut self, props: &[PropertyDef], line: u32) -> CompileResult<()> {
-        self.emit(Instr::NewObject, line);
+        // Small object maps otherwise grow one entry at a time. Keep
+        // this a bounded hint: spreads and repeated keys may differ.
+        self.emit(
+            if props.len() > 1 {
+                Instr::ObjectLiteral(props.len().min(16) as u8)
+            } else {
+                Instr::NewObject
+            },
+            line,
+        );
         for p in props {
             match p {
                 PropertyDef::Spread(e) => {
@@ -4857,6 +5287,9 @@ impl Compiler {
                             self.compile_expr(k)?;
                             self.emit(Instr::ToPropertyKey, line);
                             self.compile_expr(value)?;
+                            if method_like(value) || is_anonymous_function(value) {
+                                self.emit(Instr::SetFunctionNameDyn, line);
+                            }
                             if method_like(value) {
                                 self.emit(Instr::SetHomeObjectDeep, line);
                             }
@@ -4914,6 +5347,18 @@ impl Compiler {
         span: Span,
         bind_own_name: bool,
     ) -> CompileResult<()> {
+        self.compile_function_body(f, span, bind_own_name, false, None)
+    }
+
+    fn compile_function_body(
+        &mut self,
+        f: &Function,
+        span: Span,
+        bind_own_name: bool,
+        initializer: bool,
+        super_initializer: Option<JsStr>,
+    ) -> CompileResult<()> {
+        let in_initializer = initializer || (f.is_arrow && self.f().in_initializer);
         let captured = match &f.body {
             FunctionBody::Block(b) => collect_captured_names(b),
             FunctionBody::Expr(e) => {
@@ -4931,6 +5376,7 @@ impl Compiler {
         }
 
         let strict = f.strict || self.strict;
+        let allows_new_target = !f.is_arrow || self.f().allows_new_target;
         self.push_function(
             f.kind,
             FunctionShape {
@@ -4942,7 +5388,10 @@ impl Compiler {
             },
             captured,
         );
+        self.f().allows_new_target = allows_new_target;
+        self.f().in_initializer = in_initializer;
         self.f().is_derived_constructor = f.is_derived_constructor;
+        self.f().super_initializer = super_initializer;
 
         // A named function expression can refer to itself; the binding is the
         // function object, which `Callee` supplies.
@@ -4961,7 +5410,7 @@ impl Compiler {
         // A direct `eval` can name `arguments` without the body doing so, so
         // the object is materialised whenever one is present.
         let materialises_arguments =
-            !f.is_arrow && (self.has_direct_eval || self.mentions_arguments(f));
+            !in_initializer && !f.is_arrow && (self.has_direct_eval || self.mentions_arguments(f));
         if materialises_arguments {
             let name = self.intern.intern("arguments");
             self.declare(&name, BindingKind::Var);
@@ -5053,6 +5502,9 @@ impl Compiler {
             self.bind_pattern(&p.pattern, true, span.line)?;
         }
         self.f().in_parameters = false;
+        if f.kind.is_generator() && !simple {
+            self.emit(Instr::GeneratorStart, span.line);
+        }
         // The dead zone ends with the list, so the body reads them directly.
         if has_expressions {
             let scope = self.f().scopes.last_mut().expect("the parameter scope");
@@ -5085,7 +5537,7 @@ impl Compiler {
         // The span covers the whole function expression or declaration, which
         // is exactly what `Function.prototype.toString` must give back.
         let range = Some((span.start, span.end));
-        let compiled = self.pop_function_spanned(f.name.clone(), length, None, span.line, range);
+        let compiled = self.pop_function_spanned(f.name.clone(), length, None, span.line, range)?;
         let index = self.f().children.len() as SlotIndex;
         self.f().children.push(Ptr::new(compiled));
         self.emit(Instr::Closure(index), span.line);
@@ -5094,13 +5546,50 @@ impl Compiler {
 
     /// Compile a class, leaving its constructor on the stack.
     ///
-    /// Instance field initialisers are spliced into the constructor body rather
-    /// than kept as a separate initialiser function: they are exactly
-    /// `this.f = <init>` statements, and putting them in the constructor means
-    /// the ordinary compilation path handles their scoping and `this`.
+    /// Instance field expressions share a strict method with its own
+    /// receiver and lexical scope, independent of constructor parameters.
+    fn compile_named_value(
+        &mut self,
+        expr: &Expr,
+        name: Option<&JsStr>,
+        line: u32,
+    ) -> CompileResult<()> {
+        if let (Some(name), ExprKind::Class(class)) = (name, &expr.kind) {
+            if class.name.is_none() {
+                // An inferred name is visible to static initializers but
+                // must not create a lexical binding in the class body.
+                return self.compile_class_with_name(class, expr.span, Some(name));
+            }
+        }
+        self.compile_expr(expr)?;
+        if let Some(name) = name.filter(|_| is_anonymous_function(expr)) {
+            let idx = self.string_const(name);
+            self.emit(Instr::SetFunctionName(idx), line);
+        }
+        Ok(())
+    }
+
     fn compile_class(&mut self, c: &Class, span: Span) -> CompileResult<()> {
+        self.compile_class_with_name(c, span, None)
+    }
+
+    fn compile_class_with_name(
+        &mut self,
+        c: &Class,
+        span: Span,
+        inferred: Option<&JsStr>,
+    ) -> CompileResult<()> {
         let line = span.line;
         let derived = c.super_class.is_some();
+
+        // The class name is in its temporal dead zone during heritage
+        // and computed key evaluation, including repeated class expressions.
+        self.push_scope(true);
+        let start = self.f().num_boxes;
+        if let Some(name) = &c.name {
+            self.declare_boxed(name, BindingKind::Const);
+        }
+        self.refresh_block_cells(start, line);
 
         // The superclass is evaluated before anything else in the class body.
         match &c.super_class {
@@ -5108,13 +5597,66 @@ impl Compiler {
             None => self.emit(Instr::Undefined, line),
         }
 
-        // A class body is its own scope, so that the class name can be referred
-        // to from inside the methods even for a class expression.
-        self.push_scope(true);
-        if let Some(name) = &c.name {
-            self.declare(name, BindingKind::Const);
+        // Every instance captures the same already-coerced key. Synthetic
+        // names have distinct identities and never enter dynamic resolution.
+        let start = self.f().num_boxes;
+        let mut keys = Vec::with_capacity(c.members.len());
+        let mut fields = Vec::new();
+        for member in &c.members {
+            if let ClassMember::Method {
+                key: PropertyKey::Private(name),
+                kind,
+                is_static: false,
+                ..
+            } = member
+            {
+                // Share the function across instances, but install its brand
+                // directly on each receiver before any field initializers.
+                let slot = crate::string::JsString::from_str("<private member>");
+                self.declare_boxed(&slot, BindingKind::Const);
+                fields.push(Stmt {
+                    span,
+                    kind: StmtKind::Expr(Expr {
+                        span,
+                        kind: ExprKind::DefinePrivateField {
+                            name: name.clone(),
+                            kind: *kind,
+                            value: Box::new(Expr {
+                                span,
+                                kind: ExprKind::ClassFieldKey(slot.clone()),
+                            }),
+                        },
+                    }),
+                });
+                keys.push(Some(slot));
+            } else if matches!(
+                member,
+                ClassMember::Field {
+                    key: PropertyKey::Computed(_),
+                    ..
+                }
+            ) {
+                let slot = crate::string::JsString::from_str("<class key>");
+                self.declare_boxed(&slot, BindingKind::Const);
+                keys.push(Some(slot));
+            } else {
+                keys.push(None);
+            }
         }
 
+        fields.extend(c.members.iter().zip(&keys).filter_map(|(m, slot)| match m {
+            ClassMember::Field {
+                key,
+                value,
+                is_static: false,
+            } => Some(field_init_stmt(key, value, span, slot.as_ref())),
+            _ => None,
+        }));
+        let initializer = (!fields.is_empty()).then(|| {
+            let slot = crate::string::JsString::from_str("<class initializer>");
+            self.declare_boxed(&slot, BindingKind::Const);
+            slot
+        });
         // Each `#name` gets a fresh private symbol, held in a binding of the
         // class scope so that every method of this class -- and only this class
         // -- can reach it.
@@ -5123,24 +5665,28 @@ impl Compiler {
         for name in &private_names {
             let binding = self.private_binding_name(name);
             self.declare_boxed(&binding, BindingKind::Const);
+        }
+        self.refresh_block_cells(start, line);
+        for name in &private_names {
+            let binding = self.private_binding_name(name);
             let idx = self.string_const(name);
             self.emit(Instr::NewPrivateName(idx), line);
             self.emit_init(&binding, line);
         }
 
-        let ctor_fn = self.build_constructor(c, derived, span)?;
-        self.compile_function_value(&ctor_fn, span, false)?;
-        if let Some(name) = &c.name {
+        let ctor_fn = self.build_constructor(c, derived, span, initializer.as_ref())?;
+        self.compile_function_body(
+            &ctor_fn,
+            span,
+            false,
+            false,
+            if derived { initializer.clone() } else { None },
+        )?;
+        if let Some(name) = c.name.as_ref().or(inferred) {
             let idx = self.string_const(name);
             self.emit(Instr::SetFunctionName(idx), line);
         }
         self.emit(Instr::DefineClass, line);
-
-        // The class name binds to the constructor inside the body.
-        if let Some(name) = &c.name {
-            self.emit(Instr::Dup, line);
-            self.emit_init(name, line);
-        }
 
         // `super.x` inside the constructor resolves against the prototype, so
         // the constructor needs it as its home object too.
@@ -5157,7 +5703,7 @@ impl Compiler {
         // prototype.
         let prototype_name = self.names_prototype();
         let prototype_const = self.string_const(&prototype_name);
-        for member in &c.members {
+        for (member, slot) in c.members.iter().zip(&keys) {
             match member {
                 ClassMember::Method {
                     key,
@@ -5175,36 +5721,110 @@ impl Compiler {
                     if !*is_static {
                         self.emit(Instr::GetProp(prototype_const), line);
                     }
-                    self.compile_class_member(key, value, *kind, span)?;
+                    if let (PropertyKey::Private(name), Some(slot)) = (key, slot) {
+                        self.compile_function_value(value, span, false)?;
+                        let binding = self.private_binding_name(name);
+                        let function_name = match kind {
+                            PropertyKind::Get => self
+                                .intern
+                                .intern(&format!("get {}", binding.to_string_lossy())),
+                            PropertyKind::Set => self
+                                .intern
+                                .intern(&format!("set {}", binding.to_string_lossy())),
+                            _ => binding,
+                        };
+                        let idx = self.string_const(&function_name);
+                        self.emit(Instr::SetFunctionName(idx), line);
+                        self.emit(Instr::SetHomeObject, line);
+                        self.emit_init(slot, line);
+                    } else {
+                        self.compile_class_member(key, value, *kind, span)?;
+                    }
                     self.emit(Instr::Pop, line);
                 }
                 ClassMember::Field {
+                    key: PropertyKey::Computed(expr),
+                    ..
+                } => {
+                    self.compile_expr(expr)?;
+                    self.emit(Instr::ToPropertyKey, line);
+                    self.emit_init(slot.as_ref().expect("computed field slot"), line);
+                }
+                _ => {}
+            }
+        }
+        if let Some(name) = &c.name {
+            self.emit(Instr::Dup, line);
+            self.emit_init(name, line);
+        }
+        if let Some(slot) = initializer {
+            let init = Function {
+                own_use_strict: true,
+                is_derived_constructor: false,
+                name: None,
+                params: Vec::new(),
+                body: FunctionBody::Block(fields),
+                kind: FunctionKind::Normal,
+                is_arrow: false,
+                is_method: true,
+                strict: true,
+                span,
+            };
+            self.emit(Instr::Dup, line);
+            self.emit(Instr::GetProp(prototype_const), line);
+            self.compile_function_body(&init, span, false, true, None)?;
+            self.emit(Instr::SetHomeObject, line);
+            self.emit_init(&slot, line);
+            self.emit(Instr::Pop, line);
+        }
+        // Static field values and blocks run after all method definitions
+        // and key evaluations, in their original relative order.
+        for (member, slot) in c.members.iter().zip(&keys) {
+            match member {
+                ClassMember::Method { .. }
+                | ClassMember::Field {
+                    is_static: false, ..
+                } => continue,
+                ClassMember::Field {
                     key,
                     value,
-                    is_static,
+                    is_static: true,
                 } => {
-                    if !*is_static {
-                        // Handled by the spliced constructor prologue.
-                        continue;
-                    }
                     self.emit(Instr::Dup, line);
+                    // The receiver must remain the constructor while the
+                    // initializer runs. Only push the precomputed key after
+                    // the call, then place it below the returned value.
+                    self.compile_static_initialiser(value, span)?;
+                    let infer = value.as_ref().is_some_and(is_anonymous_function);
                     match key {
                         PropertyKey::Private(n) => {
-                            let binding = self.private_binding_name(n);
-                            self.emit_load(&binding, line);
-                            self.compile_static_initialiser(value, span)?;
-                            self.emit(Instr::DefinePrivate, line);
+                            if infer {
+                                let name = self.private_binding_name(n);
+                                let idx = self.string_const(&name);
+                                self.emit(Instr::SetFunctionName(idx), line);
+                            }
+                            self.emit_private_load(n, line)?;
+                            self.emit(Instr::Swap, line);
+                            self.emit(Instr::DefinePrivate { method: false }, line);
                         }
-                        PropertyKey::Computed(e) => {
-                            self.compile_expr(e)?;
-                            self.emit(Instr::ToPropertyKey, line);
-                            self.compile_static_initialiser(value, span)?;
-                            self.emit(Instr::DefineFieldDyn, line);
+                        PropertyKey::Computed(_) => {
+                            self.emit_lexical_read(
+                                slot.as_ref().expect("computed field slot"),
+                                line,
+                                false,
+                            );
+                            self.emit(Instr::Swap, line);
+                            if infer {
+                                self.emit(Instr::SetFunctionNameDyn, line);
+                            }
+                            self.emit(Instr::DefineStaticField(None), line);
                         }
                         _ => {
                             let idx = self.property_key_constant(key)?;
-                            self.compile_static_initialiser(value, span)?;
-                            self.emit(Instr::DefineField(idx), line);
+                            if infer {
+                                self.emit(Instr::SetFunctionName(idx), line);
+                            }
+                            self.emit(Instr::DefineStaticField(Some(idx)), line);
                         }
                     }
                     self.emit(Instr::Pop, line);
@@ -5226,7 +5846,7 @@ impl Compiler {
                     // Stack: [ctor] -> [ctor, ctor] -> [ctor, ctor, block],
                     // then `CallMethod` consumes the receiver and the callee.
                     self.emit(Instr::Dup, line);
-                    self.compile_function_value(&block, span, false)?;
+                    self.compile_function_body(&block, span, false, true, None)?;
                     self.emit(Instr::SetHomeObject, line);
                     self.emit(Instr::CallMethod(0), line);
                     self.emit(Instr::Pop, line);
@@ -5268,7 +5888,7 @@ impl Compiler {
         // The constructor is already on the stack; it is both the receiver and
         // what the call leaves behind.
         self.emit(Instr::Dup, line);
-        self.compile_function_value(&init, span, false)?;
+        self.compile_function_body(&init, span, false, true, None)?;
         self.emit(Instr::SetHomeObject, line);
         self.emit(Instr::CallMethod(0), line);
         Ok(())
@@ -5293,14 +5913,16 @@ impl Compiler {
                 self.emit(Instr::ToPropertyKey, line);
             }
             PropertyKey::Private(n) => {
-                let binding = self.private_binding_name(n);
-                self.emit_load(&binding, line);
+                self.emit_private_load(n, line)?;
             }
             _ => {}
         }
 
         // The home object is the target, which sits under the key (if any).
         self.compile_function_value(value, span, false)?;
+        if private {
+            self.emit(Instr::SetHomeObjectDeep, line);
+        }
         if !computed {
             // A method's `name` comes from its key, which the function itself
             // does not carry. An accessor is named "get x"/"set x" instead, and
@@ -5314,7 +5936,14 @@ impl Compiler {
 
         match kind {
             _ if private && kind == PropertyKind::Method => {
-                self.emit(Instr::DefinePrivate, line);
+                // The internal symbol is unique, but the public function
+                // name is the source identifier including its leading '#'.
+                if let PropertyKey::Private(n) = key {
+                    let name = self.private_binding_name(n);
+                    let idx = self.string_const(&name);
+                    self.emit(Instr::SetFunctionName(idx), line);
+                }
+                self.emit(Instr::DefinePrivate { method: true }, line);
             }
             PropertyKind::Get | PropertyKind::Set => {
                 let is_getter = kind == PropertyKind::Get;
@@ -5350,6 +5979,7 @@ impl Compiler {
         c: &Class,
         derived: bool,
         span: Span,
+        initializer: Option<&JsStr>,
     ) -> CompileResult<Function> {
         let declared = c.members.iter().find_map(|m| match m {
             ClassMember::Method {
@@ -5417,33 +6047,19 @@ impl Compiler {
         // In a derived class `this` is unavailable until `super()` runs.
         ctor.is_derived_constructor = derived;
 
-        // Splice the instance field initialisers into the body.
-        let fields: Vec<Stmt> = c
-            .members
-            .iter()
-            .filter_map(|m| match m {
-                ClassMember::Field {
-                    key,
-                    value,
-                    is_static: false,
-                } => Some(field_init_stmt(key, value, span)),
-                _ => None,
-            })
-            .collect();
-
-        if !fields.is_empty() {
-            if let FunctionBody::Block(body) = &mut ctor.body {
-                // In a derived class the fields must be set after `super()`
-                // has run, so insert just past a leading super call.
-                let at = if derived && starts_with_super_call(body) {
-                    1
-                } else {
-                    0
-                };
-                for (i, f) in fields.into_iter().enumerate() {
-                    body.insert(at + i, f);
-                }
-            }
+        if let (false, Some(slot), FunctionBody::Block(body)) =
+            (derived, initializer, &mut ctor.body)
+        {
+            body.insert(
+                0,
+                Stmt {
+                    span,
+                    kind: StmtKind::Expr(Expr {
+                        span,
+                        kind: ExprKind::ClassFieldCall(slot.clone()),
+                    }),
+                },
+            );
         }
 
         Ok(ctor)
@@ -5480,6 +6096,29 @@ impl Compiler {
     ///
     /// Prefixed so that it cannot collide with a source identifier, since `#` is
     /// not valid in one.
+    fn emit_private_load(&mut self, name: &JsStr, line: u32) -> CompileResult<()> {
+        let key = self.private_binding_name(name);
+        // Neither a with object nor a global property may supply a private name.
+        let Some(binding) = self.resolve(&key) else {
+            return self.error(
+                "undeclared private name",
+                Span {
+                    line,
+                    ..Span::default()
+                },
+            );
+        };
+        self.emit(
+            match binding.storage {
+                Storage::Boxed(slot) => Instr::GetBoxChecked(slot),
+                Storage::Upvalue(slot) => Instr::GetUpvalueChecked(slot),
+                Storage::Local(slot) => Instr::GetLocalChecked(slot),
+            },
+            line,
+        );
+        Ok(())
+    }
+
     fn private_binding_name(&mut self, name: &JsStr) -> JsStr {
         let text = format!("#{}", name.to_string_lossy());
         self.intern.intern(&text)
@@ -5501,12 +6140,17 @@ impl Compiler {
 
 /// Whether `source` could contain a direct `eval`.
 ///
-/// A direct eval is a call to the bare name `eval`, so source that never spells
-/// that name cannot have one. The test is deliberately crude: the answer only
-/// decides whether every binding is boxed, which costs an allocation per
-/// binding and never correctness.
+/// Conservatively recognise the identifier, not substrings of names such
+/// as evaluate. Only reject certain ASCII continuations. Unicode escapes can
+/// spell the identifier itself, so keep dynamic lookup in that case.
 pub fn mentions_eval(source: &str) -> bool {
-    source.contains("eval")
+    source.contains(r"\u")
+        || source.match_indices("eval").any(|(i, _)| {
+            !matches!(
+                source.as_bytes().get(i + 4),
+                Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$')
+            )
+        })
 }
 
 /// Whether a property value is a method definition, which is what gets a home

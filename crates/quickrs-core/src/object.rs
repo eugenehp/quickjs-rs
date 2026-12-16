@@ -424,6 +424,12 @@ impl Trace for Property {
 /// live entries.
 #[derive(Default)]
 pub struct PropertyMap {
+    // Rolling fingerprint of the slot layout. A cache hit must still
+    // validate its actual key and descriptor, even with a matching shape.
+    shape: u32,
+    // A set bit is only a hint. A clear bit proves absence even on
+    // prototype walks. Deletes leave stale positives until recycling.
+    presence: u32,
     entries: Vec<Option<(PropKey, Property)>>,
     /// Filled in only once there are enough entries for a hash to beat a
     /// scan, and empty until then.
@@ -465,9 +471,76 @@ impl PropertyMap {
         self.entries.len() > INDEX_THRESHOLD
     }
 
+    #[inline]
+    fn possible(&self, key: &PropKey) -> bool {
+        let token = match key {
+            PropKey::Str(n) => n.hash(),
+            PropKey::Index(i) => *i,
+            _ => 0,
+        };
+        self.presence & 1u32.rotate_left(token) != 0
+    }
+
+    /// Borrow the interned name for a presence check. The common negative
+    /// case need not construct a temporary, reference-counted property key.
+    #[inline]
+    pub(crate) fn contains_name(&self, name: &JsStr) -> bool {
+        self.borrowed_name(name).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn borrowed_name(&self, name: &JsStr) -> Option<&Property> {
+        if self.presence & 1u32.rotate_left(name.hash()) == 0 {
+            return None;
+        }
+        if self.indexed() {
+            let i = *self.index.get(&PropKey::Str(name.clone()))?;
+            return self.entries[i].as_ref().map(|(_, p)| p);
+        }
+        self.entries.iter().find_map(|entry| match entry {
+            Some((PropKey::Str(key), prop)) if Ptr::ptr_eq(key, name) || key == name => Some(prop),
+            _ => None,
+        })
+    }
+
+    /// Cache only the location of a data property. Recheck both name
+    /// and descriptor on each use, including after a hash collision.
+    #[inline]
+    pub(crate) fn cached_slot(&self, key: &PropKey, cache: &mut (u32, usize)) -> Option<&Property> {
+        if self.shape == cache.0 {
+            if let Some(Some((found, p))) = self.entries.get(cache.1) {
+                if found == key {
+                    return Some(p);
+                }
+            }
+        }
+        let idx = self.position(key)?;
+        *cache = (self.shape, idx);
+        Some(&self.entries[idx].as_ref()?.1)
+    }
+
+    /// Avoid owning a Symbol just to check an iterator override.
+    #[inline]
+    pub(crate) fn borrowed_symbol(&self, symbol: &crate::symbol::Symbol) -> Option<&Property> {
+        if self.presence & 1 == 0 {
+            return None;
+        }
+        if self.indexed() {
+            return self.get(&PropKey::Sym(symbol.clone()));
+        }
+        self.entries.iter().find_map(|entry| match entry {
+            Some((PropKey::Sym(key), p)) if crate::symbol::same_symbol(key, symbol) => Some(p),
+            _ => None,
+        })
+    }
+
     /// Where `key` lives, by whichever route this map is using.
     #[inline]
     fn position(&self, key: &PropKey) -> Option<usize> {
+        count_event!("map_search");
+        if self.live == 0 || !self.possible(key) {
+            return None;
+        }
         if self.indexed() {
             return self.index.get(key).copied();
         }
@@ -501,19 +574,33 @@ impl PropertyMap {
             self.entries[i] = Some((key, prop));
             return;
         }
+        self.insert_fresh(key, prop);
+    }
+
+    /// Only for known-distinct keys of a new object.
+    #[inline]
+    pub(crate) fn insert_fresh(&mut self, key: PropKey, prop: Property) {
+        debug_assert!(!self.contains(&key));
         let at = self.entries.len();
         if self.indexed() {
             self.index.insert(key.clone(), at);
         }
-        // Grown one at a time while small, so an object with two properties
-        // does not pay for four.
         if self.entries.len() == self.entries.capacity() && self.entries.len() < INDEX_THRESHOLD {
-            self.entries.reserve_exact(1);
+            // Bound unused space for single-key objects without reallocating each insert.
+            self.entries
+                .reserve_exact(at.max(1).min(INDEX_THRESHOLD - at));
         }
+        let token = match &key {
+            PropKey::Str(n) => n.hash(),
+            PropKey::Index(i) => *i,
+            _ => 0,
+        };
+        self.presence |= 1u32.rotate_left(token);
+        self.shape = self.shape.rotate_left(5) ^ token.wrapping_add(at as u32);
         self.entries.push(Some((key, prop)));
         self.live += 1;
         // The entry that crosses the threshold is what builds the table.
-        if self.indexed() && self.index.len() < self.entries.len() {
+        if at == INDEX_THRESHOLD {
             self.build_index();
         }
     }
@@ -521,7 +608,8 @@ impl PropertyMap {
     /// Start indexing, now that scanning would cost more than the table.
     fn build_index(&mut self) {
         self.index.clear();
-        self.index.reserve(self.entries.len());
+        self.index
+            .reserve(self.entries.len().max(self.entries.capacity().min(64)));
         for (i, slot) in self.entries.iter().enumerate() {
             if let Some((k, _)) = slot {
                 self.index.insert(k.clone(), i);
@@ -534,9 +622,19 @@ impl PropertyMap {
         if self.indexed() {
             self.index.remove(key);
         }
+        self.shape = self.shape.rotate_left(3) ^ !(i as u32);
         let taken = self.entries[i].take();
         if taken.is_some() {
             self.live -= 1;
+        }
+        // A deleted suffix cannot affect the order of any surviving key.
+        if i + 1 == self.entries.len() {
+            while matches!(self.entries.last(), Some(None)) {
+                self.entries.pop();
+            }
+            if !self.indexed() && !self.index.is_empty() {
+                self.index = HashMap::new();
+            }
         }
         // Compact once more than half the slots are holes.
         if self.entries.len() > 16 && self.live * 2 < self.entries.len() {
@@ -551,6 +649,7 @@ impl PropertyMap {
             entries.push(Some(e));
         }
         self.entries = entries;
+        self.shape = self.shape.wrapping_add(1);
         // The positions have all moved, so the index is rebuilt or let go.
         if self.indexed() {
             self.build_index();
@@ -584,6 +683,9 @@ impl PropertyMap {
             match k {
                 PropKey::Index(i) => indices.push(*i),
                 PropKey::Str(_) => strings.push(k.clone()),
+                // Private slots are not own property keys. In particular,
+                // freezing public descriptors cannot freeze private state.
+                PropKey::Sym(s) if s.kind == crate::symbol::SymbolKind::Private => {}
                 PropKey::Sym(_) => symbols.push(k.clone()),
             }
         }
@@ -784,9 +886,9 @@ impl Trace for ViewData {
 #[derive(Default)]
 pub struct MapData {
     pub entries: Vec<Option<(Value, Value)>>,
-    /// Maps a hashable key to its entry index. Keys that cannot be hashed
-    /// structurally -- objects and symbols -- are keyed by address.
-    pub index: HashMap<MapKey, usize>,
+    /// Keys outside their natural integer slot. Access through position()
+    /// so insertion-order iteration never has to merge two containers.
+    pub(crate) index: HashMap<MapKey, usize>,
     pub live: usize,
     /// True for `WeakMap`/`WeakSet`, whose keys do not keep their targets alive.
     pub weak: bool,
@@ -801,11 +903,67 @@ pub enum MapKey {
     /// Numbers are keyed by their bit pattern with `-0` folded to `+0` and every
     /// `NaN` folded together, which is what `SameValueZero` requires.
     Number(u64),
-    Str(u32, usize),
+    Str(JsStr),
     BigInt(String),
     /// Identity, by address.
     Object(usize),
     Symbol(usize),
+}
+
+impl MapData {
+    #[inline]
+    fn natural_slot(key: &Value) -> Option<usize> {
+        match key {
+            Value::Int(i) if *i >= 0 => Some(*i as usize),
+            Value::Float(x) if *x >= 0.0 && (*x as i32) as f64 == *x => Some(*x as usize),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn occupied_slot(&self, key: &Value) -> Option<usize> {
+        let i = Self::natural_slot(key)?;
+        let (stored, _) = self.entries.get(i)?.as_ref()?;
+        (Self::natural_slot(stored) == Some(i)).then_some(i)
+    }
+
+    #[inline]
+    pub(crate) fn position(&self, key: &Value) -> Option<usize> {
+        if let Some(i) = self.occupied_slot(key) {
+            return Some(i);
+        }
+        if self.index.is_empty() {
+            return None;
+        }
+        self.index.get(&map_key(key)).copied()
+    }
+
+    /// Caller has already ruled out an existing entry. Reinsertions
+    /// append after the tombstone so live iterators see the new key.
+    #[inline]
+    pub(crate) fn append_new(&mut self, key: Value, value: Value) {
+        let i = self.entries.len();
+        if Self::natural_slot(&key) != Some(i) {
+            self.index.insert(map_key(&key), i);
+        }
+        self.entries.push(Some((key, value)));
+        self.live += 1;
+    }
+
+    pub(crate) fn remove(&mut self, key: &Value) -> Option<(Value, Value)> {
+        let i = self
+            .occupied_slot(key)
+            .or_else(|| self.index.remove(&map_key(key)))?;
+        let removed = self.entries[i].take()?;
+        self.live -= 1;
+        Some(removed)
+    }
+
+    pub(crate) fn clear_live(&mut self) {
+        self.entries.fill_with(|| None);
+        self.index.clear();
+        self.live = 0;
+    }
 }
 
 impl Trace for MapData {
@@ -832,10 +990,19 @@ impl Trace for MapData {
 /// Upstream keeps these in a union discriminated by the class id; an enum makes
 /// the pairing checkable.
 pub enum ObjectData {
+    /// Internal brand and original validated spelling for JSON.rawJSON.
+    RawJson(JsStr),
     /// No internal slots beyond the ordinary ones.
     None,
     /// `[[ArrayData]]` for `Array` and `Arguments`.
     Array(ArrayData),
+    /// Internal slots, never discoverable by ownKeys or inherited by a
+    /// plain object that borrows an array iterator's prototype.
+    ArrayIterator {
+        target: Value,
+        index: u64,
+        kind: i32,
+    },
     /// `[[ParameterMap]]`: the cells a mapped `arguments` object shares with
     /// the parameters it was built from, one per index, `None` where the
     /// mapping has been broken by a delete or a redefinition.
@@ -929,14 +1096,16 @@ impl Trace for RegExpData {
 impl Trace for ObjectData {
     fn trace(&self, tracer: &mut dyn Tracer) {
         match self {
-            ObjectData::None | ObjectData::Date(_) => {}
+            ObjectData::None | ObjectData::Date(_) | ObjectData::RawJson(_) => {}
             ObjectData::Array(a) => a.trace(tracer),
             ObjectData::MappedArguments(cells) => {
                 for cell in cells.iter().flatten() {
                     tracer.visit(cell);
                 }
             }
-            ObjectData::Primitive(v) => v.trace(tracer),
+            ObjectData::Primitive(v) | ObjectData::ArrayIterator { target: v, .. } => {
+                v.trace(tracer)
+            }
             ObjectData::Function(f) => f.trace(tracer),
             ObjectData::Buffer(b) => b.trace(tracer),
             ObjectData::View(v) => v.trace(tracer),
@@ -970,7 +1139,9 @@ impl Trace for ObjectData {
     fn clear(&mut self) {
         match self {
             ObjectData::Array(a) => a.clear(),
-            ObjectData::Primitive(v) => *v = Value::Undefined,
+            ObjectData::Primitive(v) | ObjectData::ArrayIterator { target: v, .. } => {
+                *v = Value::Undefined
+            }
             ObjectData::Function(f) => f.clear(),
             ObjectData::Buffer(b) => b.clear(),
             ObjectData::Map(m) => m.clear(),
@@ -999,7 +1170,7 @@ pub fn map_key(v: &Value) -> MapKey {
         Value::Bool(b) => MapKey::Bool(*b),
         Value::Int(i) => MapKey::Number(normalise_number_key(*i as f64)),
         Value::Float(f) => MapKey::Number(normalise_number_key(*f)),
-        Value::Str(s) => MapKey::Str(s.hash(), s.len()),
+        Value::Str(s) => MapKey::Str(s.clone()),
         Value::BigInt(b) => MapKey::BigInt(b.to_string_radix(10)),
         Value::Object(o) => MapKey::Object(o.addr()),
         Value::Sym(s) => MapKey::Symbol(Ptr::as_ptr(s) as *const u8 as usize),
@@ -1056,6 +1227,33 @@ mod deferred_drop {
     std::thread_local! {
         static QUEUE: RefCell<Vec<Contents>> = const { RefCell::new(Vec::new()) };
         static DRAINING: Cell<bool> = const { Cell::new(false) };
+        // One empty backing store per small power of two, per thread.
+        // Never keep a key, value or prototype alive across a collection.
+        static SPARES: [Cell<Option<PropertyMap>>; 7] = Default::default();
+    }
+
+    pub(super) fn take(n: usize) -> Option<PropertyMap> {
+        if !(1..=64).contains(&n) || !n.is_power_of_two() {
+            return None;
+        }
+        SPARES
+            .try_with(|slots| slots[n.trailing_zeros() as usize].take())
+            .ok()
+            .flatten()
+    }
+
+    fn recycle(mut props: PropertyMap) {
+        let n = props.entries.capacity();
+        if !(1..=64).contains(&n) || !n.is_power_of_two() || props.index.capacity() > 112 {
+            return;
+        }
+        // Destruction can enqueue more objects; do it outside any TLS borrow.
+        props.entries.clear();
+        props.index.clear();
+        props.shape = 0;
+        props.presence = 0;
+        props.live = 0;
+        let _ = SPARES.try_with(|slots| slots[n.trailing_zeros() as usize].set(Some(props)));
     }
 
     pub fn release(object: &mut JsObject) {
@@ -1063,30 +1261,35 @@ mod deferred_drop {
         let props = core::mem::take(&mut object.props);
         let proto = object.proto.take();
 
-        let already = DRAINING.with(|d| d.get());
-        QUEUE.with(|q| {
-            let mut q = q.borrow_mut();
-            if !matches!(data, ObjectData::None) {
-                q.push(Contents::Data(data));
-            }
-            if !props.is_empty() {
-                q.push(Contents::Props(props));
-            }
-            if let Some(p) = proto {
-                q.push(Contents::Proto(p));
-            }
-        });
-        if already {
-            // An outer drop is already working through the queue, and will
-            // reach what was just added.
+        // Only nested destruction needs a queue. Release the outer
+        // object directly in the same LIFO order; a recursive release
+        // sees DRAINING and merely appends work, never borrows the
+        // queue while arbitrary contents are being dropped.
+        if DRAINING.with(|d| d.replace(true)) {
+            QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                if !matches!(data, ObjectData::None) {
+                    q.push(Contents::Data(data))
+                }
+                if !props.is_empty() {
+                    q.push(Contents::Props(props))
+                }
+                if let Some(p) = proto {
+                    q.push(Contents::Proto(p))
+                }
+            });
             return;
         }
-
-        DRAINING.with(|d| d.set(true));
+        drop(proto);
+        if !props.is_empty() {
+            recycle(props)
+        }
+        drop(data);
         loop {
             let next = QUEUE.with(|q| q.borrow_mut().pop());
             match next {
                 // Dropping this may queue more, which the loop picks up.
+                Some(Contents::Props(props)) => recycle(props),
                 Some(item) => drop(item),
                 None => break,
             }
@@ -1234,6 +1437,196 @@ impl JsObject {
         ))
     }
 
+    pub(crate) fn reset_record(&mut self, proto: &Option<Gc<JsObject>>) -> bool {
+        if self.class != ClassId::Object
+            || !matches!(self.data, ObjectData::None)
+            || self.uncatchable
+            || !self.extensible
+            || self.props.entries.capacity() > INDEX_THRESHOLD
+            || !matches!((&self.proto,proto), (Some(a),Some(b)) if Gc::ptr_eq(a,b))
+            || !self
+                .props
+                .iter()
+                .all(|(_, p)| p.as_data().is_some_and(|v| !v.is_object()))
+        {
+            return false;
+        }
+        self.props.entries.clear();
+        self.props.live = 0;
+        self.props.shape = 0;
+        self.props.presence = 0;
+        true
+    }
+
+    /// The VM has already established exclusive ownership of the function.
+    /// Discard every visible property and reference before caching the slot.
+    pub(crate) fn clear_arrow(&mut self) -> bool {
+        if self.class != ClassId::BytecodeFunction
+            || !self.extensible
+            || self.uncatchable
+            || self.props.entries.capacity() > INDEX_THRESHOLD
+        {
+            return false;
+        }
+        self.data = ObjectData::None;
+        self.proto = None;
+        self.props.clear();
+        self.props.shape = 0;
+        self.props.presence = 0;
+        true
+    }
+
+    pub(crate) fn reserve_properties(&mut self, n: usize) {
+        #[cfg(feature = "std")]
+        if self.props.entries.capacity() == 0 {
+            if let Some(store) = deferred_drop::take(n) {
+                self.props = store;
+                return;
+            }
+        }
+        self.props.entries.reserve_exact(n);
+    }
+
+    /// Cache the descriptor position, never a value, object or absence.
+    /// Re-check shadowing and the actual key on every level. A shape hash
+    /// collision or a replacement in the same slot must be harmless.
+    #[inline]
+    pub(crate) fn lookup_cached(
+        &self,
+        key: &PropKey,
+        length: &JsStr,
+        slots: &mut [(u32, usize); 2],
+        shared: &mut [(u32, usize); 128],
+    ) -> Option<Value> {
+        let PropKey::Str(name) = key else {
+            return self.own_value(key, length).cloned();
+        };
+        match &self.data {
+            ObjectData::None if self.class == ClassId::Object => (),
+            ObjectData::Array(array) => {
+                // An array's own length is virtual. Read it on every access,
+                // including sparse arrays, without caching a descriptor.
+                if Ptr::ptr_eq(name, length) || name.eq_str("length") {
+                    count_event!("array_length");
+                    return Some(Value::number(array.length as f64));
+                }
+            }
+            ObjectData::View(_)
+                if self.class.is_typed_array() && !crate::value::is_element_key(key) => {}
+            ObjectData::Map(_) => (),
+            _ => return self.own_value(key, length).cloned(),
+        }
+        // Match the ordinary descriptor walk in get_object_property.
+        // Bound the number of live guards even for a very long chain.
+        self.named_data(key, slots, shared, 15)
+    }
+
+    /// A single descriptor walk for HasProperty + Get. Missing is distinct
+    /// from an own undefined. Never speculate through a getter or exotic.
+    pub(crate) fn indexed_data(&self, i: u32, depth: u8) -> Option<Option<Value>> {
+        match (&self.class, &self.data) {
+            (ClassId::Array, ObjectData::Array(a)) if a.dense => {
+                if let Some(v) = a.elements.get(i as usize) {
+                    return Some(Some(v.clone()));
+                }
+            }
+            (ClassId::Object, ObjectData::None) | (ClassId::Array, ObjectData::Array(_)) => {}
+            _ => return None,
+        }
+        if let Some(prop) = self.props.get(&PropKey::Index(i)) {
+            return Some(Some(plain_value(prop)?));
+        }
+        match self.proto() {
+            None => Some(None),
+            Some(next) if depth > 0 => next.try_borrow().ok()?.indexed_data(i, depth - 1),
+            _ => None,
+        }
+    }
+
+    fn named_data(
+        &self,
+        key: &PropKey,
+        slots: &mut [(u32, usize); 2],
+        shared: &mut [(u32, usize); 128],
+        remaining: u8,
+    ) -> Option<Value> {
+        let map = &self.props;
+        // A verified descriptor hit needs no presence hash. In particular
+        // never infer absence from a cache miss or skip a shadowing getter.
+        for &(shape, index) in slots.iter() {
+            if shape == map.shape {
+                if let Some(Some((k, p))) = map.entries.get(index) {
+                    if k == key {
+                        count_event!("cache_hit");
+                        return plain_value(p);
+                    }
+                }
+            }
+        }
+        if map.possible(key) {
+            count_event!("cache_miss");
+            // Cross-site layout cache. No object is retained. Deletion,
+            // accessors and hash collisions all recheck the actual slot.
+            let found = if map.entries.len() <= 2 {
+                map.position(key)
+            } else {
+                let PropKey::Str(name) = key else { return None };
+                let entry = &mut shared[((map.shape.rotate_left(9) ^ name.hash()) as usize) & 127];
+                if entry.0 == map.shape
+                    && matches!(map.entries.get(entry.1),Some(Some((k,_))) if k==key)
+                {
+                    count_event!("layout_hit");
+                    Some(entry.1)
+                } else {
+                    let found = map.position(key);
+                    if let Some(index) = found {
+                        *entry = (map.shape, index)
+                    }
+                    found
+                }
+            };
+            if let Some(index) = found {
+                slots[1] = slots[0];
+                slots[0] = (map.shape, index);
+                // Accessors shadow the rest of the chain. Never call user
+                // code with any of the guards below still held.
+                return plain_value(&map.entries[index].as_ref()?.1);
+            }
+        }
+        let Some(proto) = self.proto() else {
+            return Some(Value::Undefined);
+        };
+        if remaining == 0 {
+            return None;
+        }
+        let parent = proto.try_borrow().ok()?;
+        // Named reads may cross Array.prototype. Length and numeric
+        // indexes are virtual properties and must use their own path.
+        if !(matches!(parent.class, ClassId::Object | ClassId::Map | ClassId::Set)
+            && matches!(parent.data, ObjectData::None)
+            || parent.class == ClassId::Array
+                && matches!(parent.data, ObjectData::Array(_))
+                && matches!(key,PropKey::Str(name) if !name.eq_str("length")))
+        {
+            return None;
+        }
+        count_event!("cached_prototype_step");
+        // An empty child often inherits a stable data slot even when
+        // setPrototypeOf swaps the parent every iteration. Check the actual
+        // parent, key and descriptor each time. Never cache its identity.
+        let (shape, index) = slots[0];
+        if parent.props.shape == shape {
+            if let Some(Some((actual, prop))) = parent.props.entries.get(index) {
+                if actual == key {
+                    count_event!("inherited_slot");
+                    return plain_value(prop);
+                }
+            }
+        }
+        parent.named_data(key, slots, shared, remaining - 1)
+    }
+
+    #[inline]
     pub fn own_value(&self, key: &PropKey, length_name: &JsStr) -> Option<&Value> {
         if matches!(
             self.data,
@@ -1522,6 +1915,14 @@ impl Trace for JsObject {
 impl core::fmt::Debug for JsObject {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "[object {}]", self.class.to_string_tag())
+    }
+}
+
+#[inline]
+fn plain_value(property: &Property) -> Option<Value> {
+    match &property.value {
+        PropValue::Value(v) if !v.is_uninitialized() => Some(v.clone()),
+        _ => None,
     }
 }
 

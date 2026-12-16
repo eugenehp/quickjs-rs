@@ -88,6 +88,9 @@ pub struct Parser<'a> {
     prev_end: usize,
     strict: bool,
     ctx: Context,
+    // Decoded, syntactically direct calls only. Comments, member names,
+    // regexps and optional calls cannot introduce dynamic bindings.
+    pub(crate) direct_eval: bool,
     source_type: SourceType,
     intern: Interner,
 }
@@ -112,6 +115,7 @@ impl<'a> Parser<'a> {
                 ..Context::default()
             },
             source_type,
+            direct_eval: false,
             intern,
             stack_base: crate::context::approximate_stack_pointer(),
             stack_headroom: crate::context::DEFAULT_STACK_HEADROOM,
@@ -1642,6 +1646,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.at(Punct::LParen) {
+                self.direct_eval |= matches!(&expr.kind, ExprKind::Ident(n) if n.eq_str("eval"));
                 let args = self.parse_arguments()?;
                 expr = Expr {
                     span: self.span_from(start, line),
@@ -1826,8 +1831,19 @@ impl<'a> Parser<'a> {
                 // boundaries, which are already resolved by this point.
                 return Ok(e);
             }
-            TokenKind::Punct(Punct::LBracket) => return self.parse_array_literal(),
-            TokenKind::Punct(Punct::LBrace) => return self.parse_object_literal(),
+            TokenKind::Punct(p @ (Punct::LBracket | Punct::LBrace)) => {
+                // A for-head excludes "in" at its top level only. Nested
+                // literals and cover patterns have +In initializers.
+                let saved = self.ctx.no_in;
+                self.ctx.no_in = false;
+                let literal = if p == Punct::LBracket {
+                    self.parse_array_literal()
+                } else {
+                    self.parse_object_literal()
+                };
+                self.ctx.no_in = saved;
+                return literal;
+            }
             TokenKind::Ident { ref name, escaped } => {
                 let name = name.clone();
                 if !escaped {
@@ -2202,7 +2218,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Punct(Punct::LBracket) => {
                 self.next_operand()?;
-                let e = self.parse_assignment_expr()?;
+                // ComputedPropertyName always enables In, even in a for head.
+                let outside = core::mem::replace(&mut self.ctx.no_in, false);
+                let result = self.parse_assignment_expr();
+                self.ctx.no_in = outside;
+                let e = result?;
                 self.expect_op(Punct::RBracket)?;
                 Ok(PropertyKey::Computed(Box::new(e)))
             }
@@ -2290,6 +2310,12 @@ impl<'a> Parser<'a> {
     /// may be read and called anywhere, and are only rejected as the target of a
     /// binding or an assignment.
     fn check_reference_name(&self, name: &JsStr, escaped: bool) -> LexResult<()> {
+        // All reserved and contextual names are at least two code units
+        // long and start with a lowercase ASCII letter. Check decoded
+        // units so an escape cannot bypass the keyword restrictions.
+        if name.len() < 2 || !(97..=122).contains(&name.unit(0)) {
+            return Ok(());
+        }
         for kw in crate::names::KEYWORDS {
             if *kw == "using" {
                 continue;
@@ -2356,6 +2382,12 @@ impl<'a> Parser<'a> {
     /// Reject the reserved words that may not be used as a binding in the
     /// current mode.
     fn check_binding_name(&self, name: &JsStr, _escaped: bool) -> LexResult<()> {
+        // All reserved and contextual names are at least two code units
+        // long and start with a lowercase ASCII letter. Check decoded
+        // units so an escape cannot bypass the keyword restrictions.
+        if name.len() < 2 || !(97..=122).contains(&name.unit(0)) {
+            return Ok(());
+        }
         for kw in crate::names::KEYWORDS {
             // `using` falls inside upstream's keyword atom range but is a
             // contextual keyword: `var using = 1` is legal, and only
@@ -2695,7 +2727,14 @@ impl<'a> Parser<'a> {
         // expression. Reading it under the outer context matches the spec for
         // declarations.
         let name = if matches!(self.tok.kind, TokenKind::Ident { .. }) {
-            Some(self.parse_binding_identifier()?)
+            let outer = self.ctx;
+            if !declaration {
+                self.ctx.in_generator = kind.is_generator();
+                self.ctx.in_async = kind.is_async();
+            }
+            let name = self.parse_binding_identifier();
+            self.ctx = outer;
+            Some(name?)
         } else if declaration {
             return self.error("a function declaration requires a name");
         } else {

@@ -238,8 +238,7 @@ fn space_chars() -> CharSet {
 
 /// Resolve a `\p{...}` property name to a set.
 ///
-/// General categories and a handful of binary properties are supported; script
-/// properties need data the generated tables do not carry.
+/// General categories, scripts, script extensions and selected binary properties.
 pub fn unicode_property(name: &str, value: Option<&str>) -> Option<CharSet> {
     // `\p{General_Category=Lu}` and the bare `\p{Lu}` shorthand.
     let category_name = match (name, value) {
@@ -254,6 +253,11 @@ pub fn unicode_property(name: &str, value: Option<&str>) -> Option<CharSet> {
         }
     }
 
+    #[cfg(feature = "unicode-properties")]
+    if let ("Script" | "sc" | "Script_Extensions" | "scx", Some(script)) = (name, value) {
+        return super::scripts::ranges(script, matches!(name, "Script_Extensions" | "scx"))
+            .map(ranges_to_set);
+    }
     // Binary properties.
     let binary = match name {
         "Any" => CharSet::all(),

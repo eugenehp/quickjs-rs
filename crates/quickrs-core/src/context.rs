@@ -102,7 +102,13 @@ fn throw_type_error(
             crate::object::ObjectData::Function(crate::object::FunctionData::Script {
                 closure,
                 ..
-            }) => !closure.func.is_strict && !closure.func.is_arrow && !closure.func.is_method,
+            }) => {
+                !closure.func.is_strict
+                    && !closure.func.is_arrow
+                    && !closure.func.is_method
+                    && !closure.func.kind.is_generator()
+                    && !closure.func.kind.is_async()
+            }
             _ => false,
         };
         if lenient {
@@ -293,7 +299,21 @@ pub struct Job {
     pub args: Vec<Value>,
 }
 
+/// Select the execution plan for newly compiled functions. Existing functions
+/// retain their original plan, including suspended generator frames.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VmMode {
+    /// Original interpreter, including the pre-existing counted-loop fast paths.
+    Stack,
+    /// Lower profitable regions and retain the existing loop specializations.
+    #[default]
+    Hybrid,
+    /// Lower every eligible basic block, including short blocks.
+    Register,
+}
+
 pub struct Context {
+    vm_mode: VmMode,
     pub heap: GcHeap,
     pub interner: Interner,
     pub names: Names,
@@ -329,6 +349,7 @@ pub struct Context {
     interrupted: bool,
     /// The host's interrupt callback, consulted every so often.
     interrupt_handler: Option<Box<dyn InterruptHandler>>,
+    buffer_budget: Option<usize>,
     /// Told about rejections nothing is waiting for.
     rejection_tracker: Option<Box<dyn RejectionTracker>>,
     /// Told about each stage of a promise's life.
@@ -355,6 +376,28 @@ pub struct Context {
     /// to carry it out. A slot rather than a box: a call is far too common a
     /// thing to allocate for.
     pub(crate) pending_call: Option<crate::vm::CallRequest>,
+    /// Monomorphic shape and slot hints at hashed bytecode sites.
+    /// Bounded per realm. The key table holds only immutable names.
+    pub(crate) json_keys: Vec<Option<JsStr>>,
+    pub(crate) indexed_names: Option<Box<crate::vm::IndexedNames>>,
+    pub(crate) json_record: Option<Box<crate::builtins::json::RecordTemplate>>,
+    pub(crate) literal_program: Option<(JsStr, JsStr, Ptr<crate::regexp::Program>)>,
+    pub(crate) json_tree: Option<Box<crate::builtins::json::TreeCache>>,
+    pub(crate) layout_slots: [(u32, usize); 128],
+    pub(crate) read_cache: [[(u32, usize); 2]; 256],
+    /// Only cleared cells without escaped references may survive here.
+    pub(crate) spare_bindings: Vec<Gc<VarBox>>,
+    spare_record: Option<Gc<JsObject>>,
+    /// One cleared dense array discarded by a local assignment.
+    // Two shells let a projection consume a temporary array while the
+    // previous destination is still live. Never retain unbounded capacity.
+    spare_arrays: [Option<Gc<JsObject>>; 2],
+    /// At most one cleared single-binding environment. No function,
+    /// lexical value or parent reference is kept alive by this slot.
+    pub(crate) spare_capture: Vec<Gc<VarBox>>,
+    /// Cleared function shell. Holds neither bytecode nor a prototype.
+    pub(crate) spare_arrow: Option<Gc<JsObject>>,
+    pub(crate) spare_stacks: Vec<crate::vm::CallStack>,
     /// Argument vectors from finished calls. Every call builds one, so keeping
     /// a few saves an allocation and a free per call.
     pub(crate) spare_args: Vec<Vec<Value>>,
@@ -420,6 +463,15 @@ impl Context {
         crate::builtins::install_base_objects(self);
     }
 
+    /// Choose the execution plan for functions compiled after this call.
+    pub fn set_vm_mode(&mut self, mode: VmMode) {
+        self.vm_mode = mode;
+    }
+
+    pub fn vm_mode(&self) -> VmMode {
+        self.vm_mode
+    }
+
     /// Create a realm with its intrinsics installed.
     pub fn new() -> Context {
         Context::build(true)
@@ -434,6 +486,7 @@ impl Context {
         let well_known = WellKnown::new(&mut make);
         let blank_func = Ptr::new(crate::bytecode::FunctionBytecode::blank());
         let mut ctx = Context {
+            vm_mode: VmMode::default(),
             heap: GcHeap::new(),
             interner,
             names,
@@ -451,6 +504,7 @@ impl Context {
             stack_headroom: DEFAULT_STACK_HEADROOM,
             interrupted: false,
             interrupt_handler: None,
+            buffer_budget: None,
             rejection_tracker: None,
             promise_hook: None,
             growable_shared_allowed: true,
@@ -459,6 +513,19 @@ impl Context {
             blank_closure: Ptr::new(crate::bytecode::Closure::blank(blank_func)),
             joining: Vec::new(),
             pending_call: None,
+            json_keys: Vec::new(),
+            indexed_names: None,
+            json_record: None,
+            literal_program: None,
+            json_tree: None,
+            layout_slots: [(0, usize::MAX); 128],
+            read_cache: [[(0, usize::MAX); 2]; 256],
+            spare_bindings: Vec::new(),
+            spare_record: None,
+            spare_arrays: [None, None],
+            spare_capture: Vec::new(),
+            spare_arrow: None,
+            spare_stacks: Vec::new(),
             spare_args: Vec::new(),
             countdown: 0,
             random: initial_random_seed(),
@@ -482,7 +549,12 @@ impl Context {
     /// The global object.
     #[inline]
     pub fn global(&self) -> Gc<JsObject> {
-        self.global.clone().expect("global object is installed")
+        self.global_ref().clone()
+    }
+
+    #[inline]
+    pub(crate) fn global_ref(&self) -> &Gc<JsObject> {
+        self.global.as_ref().expect("global object is installed")
     }
 
     pub fn set_global(&mut self, g: Gc<JsObject>) {
@@ -581,6 +653,16 @@ impl Context {
         })
     }
 
+    /// Only use for a freshly allocated result, before publishing it to JS.
+    pub(crate) fn finish_fresh_constructor(&mut self, obj: Gc<JsObject>) -> JsResult<Value> {
+        if self.is_constructing() {
+            let intrinsic = obj.borrow().proto().cloned();
+            let proto = self.prototype_from_new_target(intrinsic)?;
+            obj.borrow_mut().set_proto(proto);
+        }
+        Ok(Value::Object(obj))
+    }
+
     pub fn new_target(&self) -> &Value {
         &self.new_target
     }
@@ -638,6 +720,23 @@ impl Context {
         // Whatever the running block had left is forgotten, so a new limit
         // takes effect on the next instruction rather than the next block.
         self.countdown = 0;
+    }
+
+    /// Cumulative JS backing-store allocation allowance until explicitly reset.
+    /// This is not a total process or live-heap limit. Trusted host allocations
+    /// via new_array_buffer bypass it. Use try_new_array_buffer for metered calls.
+    pub fn set_buffer_budget(&mut self, bytes: Option<usize>) {
+        self.buffer_budget = bytes;
+    }
+    /// Bytes still available to this invocation, or None when unmetered.
+    pub fn buffer_budget(&self) -> Option<usize> {
+        self.buffer_budget
+    }
+    pub(crate) fn charge_buffer(&mut self, bytes: usize) -> Option<()> {
+        if let Some(left) = &mut self.buffer_budget {
+            *left = left.checked_sub(bytes)?;
+        }
+        Some(())
     }
 
     /// Install a callback the engine consults periodically, so that an
@@ -724,6 +823,24 @@ impl Context {
         }
     }
 
+    /// Whole iterations that fit before the next mandatory poll.
+    #[inline]
+    pub(crate) fn available_steps(&self, per_step: u64) -> u64 {
+        self.countdown / per_step
+    }
+    /// Consume precharged instructions without crossing an interrupt
+    /// boundary. On failure leave the following opcode for normal dispatch.
+    #[inline]
+    pub(crate) fn tick_precharged(&mut self, count: u64) -> bool {
+        if self.countdown < count {
+            return false;
+        }
+        self.countdown -= count;
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::charge("precharged_ticks", count);
+        true
+    }
+
     /// Charge one instruction against the budget.
     ///
     /// Returns false when it is exhausted, which the interpreter turns into a
@@ -733,6 +850,7 @@ impl Context {
     /// the limits themselves are only consulted when it runs out.
     #[inline]
     pub(crate) fn tick(&mut self) -> bool {
+        count_event!("single_tick_attempts");
         match self.countdown.checked_sub(1) {
             Some(left) => {
                 self.countdown = left;
@@ -764,6 +882,9 @@ impl Context {
                 *left -= block;
                 block
             }
+            // With neither quota nor callback there is no poll to service.
+            // Installing either one clears countdown even mid-invocation.
+            None if self.interrupt_handler.is_none() => u64::MAX,
             None => interval,
         };
         true
@@ -899,9 +1020,74 @@ impl Context {
     /// Allocate an object, collecting first if enough has accumulated.
     pub fn alloc_object(&mut self, obj: JsObject) -> Gc<JsObject> {
         if self.heap.should_collect() {
-            self.heap.collect();
+            self.heap.collect_automatic();
         }
         self.heap.alloc(obj)
+    }
+
+    /// Only the unobservable previous value of an overwritten slot qualifies.
+    /// Keep one empty, bounded allocation. Never cache a property or payload.
+    #[inline]
+    pub(crate) fn retire_record(&mut self, old: Value) {
+        let Value::Object(cell) = old else { return };
+        if self.spare_record.is_none()
+            && self.heap.owns_unique(&cell)
+            && cell
+                .try_borrow_mut()
+                .is_ok_and(|mut o| o.reset_record(&self.intrinsics.object_prototype))
+        {
+            self.spare_record = Some(cell);
+        }
+    }
+
+    pub(crate) fn take_record(&mut self) -> Option<Gc<JsObject>> {
+        let cell = self.spare_record.take()?;
+        // The embedder can swap out the public heap between calls.
+        if !self.heap.owns_unique(&cell)
+            || !matches!((cell.borrow().proto(), &self.intrinsics.object_prototype),
+                         (Some(old), Some(current)) if Gc::ptr_eq(old,current))
+        {
+            return None;
+        }
+        count_event!("reused_record");
+        Some(cell)
+    }
+
+    pub(crate) fn retire_array(&mut self, cell: &Gc<JsObject>) {
+        if self.spare_arrays[1].is_some() || !self.heap.owns_unique(cell) {
+            return;
+        }
+        let Ok(mut obj) = cell.try_borrow_mut() else {
+            return;
+        };
+        if obj.class != ClassId::Array
+            || !obj.is_extensible()
+            || obj.uncatchable
+            || !obj.props().is_empty()
+            || !matches!((obj.proto(), self.intrinsics.array_prototype.as_ref()),
+                (Some(a), Some(b)) if Gc::ptr_eq(a,b))
+        {
+            return;
+        }
+        let Some(a) = obj.array_mut() else { return };
+        if !a.dense || !a.length_writable || a.elements.capacity() > 128 {
+            return;
+        }
+        a.elements.clear();
+        a.length = 0;
+        self.spare_arrays[1] = self.spare_arrays[0].replace(cell.clone());
+    }
+
+    pub(crate) fn take_array(&mut self) -> Option<Gc<JsObject>> {
+        let cell = self.spare_arrays[0].take()?;
+        self.spare_arrays[0] = self.spare_arrays[1].take();
+        if !self.heap.owns_unique(&cell)
+            || !matches!((cell.borrow().proto(), self.intrinsics.array_prototype.as_ref()),
+                (Some(a), Some(b)) if Gc::ptr_eq(a,b))
+        {
+            return None;
+        }
+        Some(cell)
     }
 
     pub fn alloc_box(&mut self, value: Value) -> Gc<VarBox> {
@@ -971,6 +1157,8 @@ impl Context {
             (ClassId::Arguments, ObjectData::None)
         };
         let obj = self.alloc_object(JsObject::with_data(class, proto, data));
+        // Reserve indices, length, iterator and callee in one allocation.
+        obj.borrow_mut().reserve_properties(args.len() + 3);
         // The indices come first, so they lead the key order.
         for (i, v) in args.iter().enumerate() {
             self.define_own(
@@ -1040,6 +1228,7 @@ impl Context {
                 ctor: CtorKind::None,
             }),
         ));
+        obj.borrow_mut().reserve_properties(2);
         // `length` and `name` are configurable but not writable or enumerable,
         // which is what every built-in has.
         let name_str = self.intern(name);
@@ -1272,6 +1461,9 @@ impl Context {
                     o.props_mut().insert(key, prop);
                     return;
                 }
+                // Sparse elements and accessors extend length just as dense
+                // elements do, including after a prior descriptor spill.
+                arr.length = arr.length.max(i.saturating_add(1));
             }
         }
         obj.borrow_mut().props_mut().insert(key, prop);
@@ -1641,6 +1833,11 @@ impl Context {
     /// is a `const`.
     pub fn set_global_lexical(&mut self, name: &JsStr, value: Value) -> JsResult<bool> {
         let writable = match self.global_lexicals.get(&lexical_key(name)) {
+            Some((v, _)) if v.is_uninitialized() => {
+                return Err(
+                    self.reference_error("cannot access a binding before it is initialised")
+                );
+            }
             Some((_, w)) => *w,
             None => return Ok(false),
         };
@@ -1769,6 +1966,12 @@ impl Drop for Context {
         self.trace_pc = 0;
         self.spare_frames.clear();
         self.spare_args.clear();
+        self.spare_stacks.clear();
+        self.spare_bindings.clear();
+        self.spare_record = None;
+        self.spare_arrays = [None, None];
+        self.spare_capture.clear();
+        self.spare_arrow = None;
         self.interrupt_handler = None;
         self.rejection_tracker = None;
         self.promise_hook = None;

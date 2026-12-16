@@ -42,7 +42,7 @@ impl Trace for GeneratorData {
 
 /// How a generator was resumed, which decides what happens at the `yield`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Resume {
+pub(crate) enum Resume {
     /// `next(v)`: the `yield` expression evaluates to `v`.
     Next,
     /// `return(v)`: the generator unwinds as if the `yield` were a `return`.
@@ -115,28 +115,36 @@ impl Context {
         };
 
         // Deliver the resumption value to the suspended `yield`.
-        match how {
-            Resume::Next => frame.push_value(sent),
-            Resume::Return => {
-                // Unwind the frame as though the `yield` had been a `return`,
-                // so that any `finally` blocks still run.
-                let value = sent;
-                match self.unwind_for_return(&mut frame, value.clone())? {
-                    true => frame.push_value(Value::Undefined),
-                    false => {
+        if frame.delegation.is_some() {
+            // The inner iterator handles abrupt completions first. The VM
+            // routes any resulting throw/return through the outer handlers.
+            frame.delegation = Some(how);
+            frame.push_value(sent);
+        } else {
+            match how {
+                Resume::Next => frame.push_value(sent),
+                Resume::Return => {
+                    // Unwind the frame as though the `yield` had been a `return`,
+                    // so that any `finally` blocks still run.
+                    let value = sent;
+                    match self.unwind_for_return(&mut frame, value.clone())? {
+                        // A suspended return goes straight to finally. There is
+                        // no normal yield result above the saved handler stack.
+                        true => {}
+                        false => {
+                            self.finish_generator(obj);
+                            return self.iter_result(value, true);
+                        }
+                    }
+                }
+                Resume::Throw => {
+                    if !self.unwind_for_throw(&mut frame, sent.clone())? {
                         self.finish_generator(obj);
-                        return self.iter_result(value, true);
+                        return Err(sent);
                     }
                 }
             }
-            Resume::Throw => {
-                if !self.unwind_for_throw(&mut frame, sent.clone())? {
-                    self.finish_generator(obj);
-                    return Err(sent);
-                }
-            }
         }
-
         if let ObjectData::Generator(g) = &obj.borrow().data {
             g.running.set(true);
         }
@@ -147,10 +155,15 @@ impl Context {
 
         match outcome {
             Ok(Resumed::Yielded(value, frame)) => {
+                let delegated = frame.delegation.is_some();
                 if let ObjectData::Generator(g) = &obj.borrow().data {
                     *g.frame.borrow_mut() = Some(frame);
                 }
-                self.iter_result(value, false)
+                if delegated {
+                    Ok(value)
+                } else {
+                    self.iter_result(value, false)
+                }
             }
             Ok(Resumed::Returned(value)) => {
                 self.finish_generator(obj);

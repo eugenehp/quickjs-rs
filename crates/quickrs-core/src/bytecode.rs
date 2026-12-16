@@ -62,6 +62,10 @@ impl Trace for VarBox {
 /// What a direct `eval` at one call site can see.
 #[derive(Clone)]
 pub struct EvalScope {
+    /// Direct eval inherits this permission through arrows and nested evals.
+    pub allows_new_target: bool,
+    /// Preserve the restriction through direct eval and nested arrows.
+    pub in_initializer: bool,
     /// The visible bindings: name, where its cell lives, and whether it is
     /// immutable.
     pub bindings: Vec<(JsStr, EvalSlot, BindingRole)>,
@@ -122,6 +126,8 @@ pub enum Instr {
     Dup,
     /// Duplicate the top two values: `a b` becomes `a b a b`.
     Dup2,
+    /// Duplicate a computed reference after resolving its property key once.
+    DupReference,
     /// Discard the top of the stack.
     Pop,
     /// Exchange the top two values.
@@ -173,12 +179,19 @@ pub enum Instr {
     /// because a named function expression, a default value, or a destructuring
     /// parameter all shift what slot a parameter would otherwise occupy.
     LoadArg(SlotIndex),
+    /// Bind a positional argument directly into an ordinary local.
+    BindArgument {
+        arg: SlotIndex,
+        local: SlotIndex,
+    },
     /// Push an array of the arguments from index `n` onwards, for a rest
     /// parameter.
     RestArgs(SlotIndex),
 
     GetUpvalue(SlotIndex),
     SetUpvalue(SlotIndex),
+    /// Store to a captured lexical only after it has been initialised.
+    SetUpvalueChecked(SlotIndex),
     GetUpvalueChecked(SlotIndex),
 
     /// Read a global by name, throwing a `ReferenceError` when absent.
@@ -222,6 +235,8 @@ pub enum Instr {
     /// literals and class fields.
     DefineField(ConstIndex),
     DefineFieldDyn,
+    /// Static initializers can run after arbitrary changes to the constructor.
+    DefineStaticField(Option<ConstIndex>),
     /// Define an accessor half. `is_getter` selects which.
     DefineAccessor {
         key: ConstIndex,
@@ -233,6 +248,8 @@ pub enum Instr {
 
     // ---- object and array construction ------------------------------------
     NewObject,
+    /// Bounded storage hint for a multi-property literal.
+    ObjectLiteral(u8),
     NewArray,
     /// Append the top of stack to the array beneath it.
     ArrayPush,
@@ -272,6 +289,11 @@ pub enum Instr {
         op: BinKind,
         imm: i32,
     },
+    /// Inline the constant load without folding or rounding the arithmetic.
+    BinOpConst {
+        op: BinKind,
+        index: ConstIndex,
+    },
     /// A binary operator on two locals, with neither pushed first.
     LocalBinOpLocal {
         op: BinKind,
@@ -291,7 +313,6 @@ pub enum Instr {
     Mod,
     Pow,
     Neg,
-    /// Unary `+`, which is `ToNumber` and throws for BigInt.
     /// Declare a `var` introduced by a direct `eval` inside a function: it
     /// belongs to the calling frame, not to the global object.
     DefineEvalVar(ConstIndex),
@@ -299,9 +320,13 @@ pub enum Instr {
     /// can see, and the count is the number of arguments on the stack.
     DirectEval {
         scope: ConstIndex,
+        spread: bool,
         argc: u16,
     },
+    /// Unary plus rejects BigInt, even after object-to-primitive conversion.
     ToNumber,
+    /// Increment and decrement keep BigInt in its own numeric domain.
+    ToNumeric,
     /// Add or subtract one, keeping a BigInt a BigInt. The operand must
     /// already be numeric.
     Step(bool),
@@ -336,7 +361,9 @@ pub enum Instr {
     SetPrivate,
     /// Define a private field or method, which unlike assignment does not
     /// require the field to exist already.
-    DefinePrivate,
+    DefinePrivate {
+        method: bool,
+    },
     /// `#name in obj`: pops the private name then the object.
     HasPrivate,
     TypeOf,
@@ -353,6 +380,8 @@ pub enum Instr {
     ToJsString,
     /// `ToObject`, used by `with` and by the head of a `for...in`.
     ToObject,
+    /// Reject nullish values before destructuring without boxing primitives.
+    RequireObjectCoercible,
 
     // ---- control flow ------------------------------------------------------
     Jump(Label),
@@ -455,6 +484,10 @@ pub enum Instr {
     /// Begin `for await...of`: prefer `Symbol.asyncIterator`, falling back to
     /// the synchronous protocol.
     IterStartAsync,
+    /// Begin synchronous delegation with a live iterator and cached next.
+    DelegateStart,
+    /// Forward a completion, suspending with the exact iterator result.
+    DelegateStep,
     /// Call `next` and push its raw result, which the caller awaits.
     IterNextRaw,
     /// Unpack an awaited iterator result, jumping to the label when it is done.
@@ -475,6 +508,8 @@ pub enum Instr {
     IterClose,
 
     // ---- generators and async ----------------------------------------------
+    /// Parameter initialization is complete; suspend before any body code.
+    GeneratorStart,
     /// Suspend and yield the top of stack.
     Yield,
     /// `yield*`: delegate to the iterator on the stack.
@@ -506,8 +541,14 @@ pub enum Instr {
     PopWithScope,
     /// Read a name, consulting the `with` scopes before the global object.
     GetWithBinding(ConstIndex),
+    /// GetBindingValue for a reference already resolved by HasWithBinding.
+    GetResolvedWith(ConstIndex),
+    /// Sloppy deletion after exhausting the dynamic binding chain.
+    DeleteGlobalBinding(ConstIndex),
     /// Assign to a name, consulting the `with` scopes first.
     SetWithBinding(ConstIndex),
+    /// Pop the original with environment and then its incoming value.
+    SetResolvedWith(ConstIndex),
     /// Whether the innermost `with` object has the name, used to decide whether
     /// a call's receiver is that object.
     HasWithBinding(ConstIndex),
@@ -516,6 +557,8 @@ pub enum Instr {
     /// Set the inferred name of the function on the top of stack, for
     /// `const f = () => {}`.
     SetFunctionName(ConstIndex),
+    /// Infer the name of an anonymous method from a computed key.
+    SetFunctionNameDyn,
     /// Build a class from `[superclass, constructor]`, leaving the constructor.
     ///
     /// Links the constructor to its prototype object, the prototype object to
@@ -563,6 +606,10 @@ pub enum Instr {
 
 /// One compiled function.
 pub struct FunctionBytecode {
+    pub(crate) register_spans: bool,
+    pub(crate) register_code: crate::vm::registers::Compiled,
+    pub(crate) number_loops: Vec<crate::vm::counting::Loop>,
+    pub(crate) numeric_stores: Vec<crate::vm::registers::Plan>,
     pub name: Option<JsStr>,
     pub code: Vec<Instr>,
     /// Source line of each instruction.
@@ -585,6 +632,8 @@ pub struct FunctionBytecode {
     pub num_locals: u32,
     /// Frame slots needed for boxed locals.
     pub num_boxes: u32,
+    /// Fresh var slots start as undefined. Lexical slots retain their TDZ.
+    pub(crate) hoisted_vars: Box<[(bool, u16)]>,
     /// How to populate each upvalue when a closure is built.
     pub captures: Vec<Capture>,
     /// Nested functions, referenced by [`Instr::Closure`].
@@ -633,6 +682,10 @@ impl FunctionBytecode {
     pub fn blank() -> FunctionBytecode {
         FunctionBytecode {
             name: None,
+            register_spans: false,
+            register_code: Default::default(),
+            number_loops: Vec::new(),
+            numeric_stores: Vec::new(),
             code: Vec::new(),
             lines: Vec::new(),
             offsets: Vec::new(),
@@ -641,6 +694,7 @@ impl FunctionBytecode {
             length: 0,
             num_locals: 0,
             num_boxes: 0,
+            hoisted_vars: Default::default(),
             captures: Vec::new(),
             children: Vec::new(),
             kind: FunctionKind::Normal,
@@ -719,6 +773,9 @@ pub struct Closure {
     /// For an arrow written inside a derived constructor, the cell that says
     /// whether `super()` has run.
     pub captured_derived_this: Option<Gc<VarBox>>,
+    /// The active constructor for a lexical super call. It may differ from
+    /// new.target and must not be inferred from a public prototype property.
+    pub captured_constructor: Option<Gc<crate::object::JsObject>>,
     /// The `with` objects in scope where the function was written, which stay
     /// part of its scope chain however it is later called.
     pub with_scopes: Vec<Value>,
@@ -734,6 +791,7 @@ impl Closure {
             captured_this: None,
             captured_new_target: None,
             captured_derived_this: None,
+            captured_constructor: None,
             with_scopes: Vec::new(),
         }
     }
@@ -748,6 +806,9 @@ impl Trace for Closure {
             t.trace(tracer);
         }
         if let Some(c) = &self.captured_derived_this {
+            tracer.visit(c);
+        }
+        if let Some(c) = &self.captured_constructor {
             tracer.visit(c);
         }
         for w in &self.with_scopes {
@@ -781,7 +842,7 @@ pub struct CodeBuilder {
 }
 
 /// Call `f` with every jump target an instruction carries.
-fn for_each_label(instr: &mut Instr, mut f: impl FnMut(&mut Label)) {
+pub(crate) fn for_each_label(instr: &mut Instr, mut f: impl FnMut(&mut Label)) {
     use Instr::*;
     match instr {
         Jump(l)
@@ -816,6 +877,7 @@ fn stores_one(instr: &Instr) -> bool {
             | Instr::SetBox(_)
             | Instr::InitBox(_)
             | Instr::SetUpvalue(_)
+            | Instr::SetUpvalueChecked(_)
             | Instr::SetGlobal(_)
             | Instr::InitGlobalLexical(_)
     )
@@ -835,7 +897,21 @@ fn stores_one(instr: &Instr) -> bool {
 pub fn optimize(code: &mut Vec<Instr>, lines: &mut Vec<u32>, offsets: &mut Vec<u32>) {
     // Twice, because removing one sequence uncovers the next: a `for` loop's
     // `i++` only looks like a bare step once the value it discards is gone.
-    while optimize_once(code, lines, offsets) {}
+    // Reuse the same target table for jump threading and remapping.
+    // Small functions avoid heap scratch entirely. Larger ones reserve
+    // once, including the end-of-code sentinel, across all passes.
+    let len = code.len();
+    let mut short_labels = [0; 65];
+    let mut short_flags = [false; 129];
+    let (mut long_labels, mut long_flags);
+    let (labels, flags) = if len <= 64 {
+        (&mut short_labels[..], &mut short_flags[..])
+    } else {
+        long_labels = vec![0; len + 1];
+        long_flags = vec![false; 2 * len + 1];
+        (&mut long_labels[..], &mut long_flags[..])
+    };
+    while optimize_once(code, lines, offsets, labels, flags) {}
 }
 
 /// Point every jump at where it would actually end up.
@@ -843,21 +919,21 @@ pub fn optimize(code: &mut Vec<Instr>, lines: &mut Vec<u32>, offsets: &mut Vec<u
 /// A jump to a jump is common where one construct ends inside another -- a
 /// `break` out of a loop inside an `if`, a `return` from a `try`. Following
 /// the chain here means the interpreter never has to.
-fn thread_jumps(code: &mut [Instr]) -> bool {
-    // Where each index finally lands, followed once so that no jump has to be
-    // chased twice and a ring of jumps cannot spin.
-    let dest: Vec<Label> = (0..code.len())
-        .map(|i| {
-            let mut at = i;
-            for _ in 0..code.len() {
-                match code.get(at) {
-                    Some(Instr::Jump(next)) if (*next as usize) != at => at = *next as usize,
-                    _ => break,
-                }
+fn thread_jumps(code: &mut [Instr], dest: &mut [Label]) -> bool {
+    // No unconditional jump can be the target of a chain in this case.
+    if !code.iter().any(|i| matches!(i, Instr::Jump(_))) {
+        return false;
+    }
+    for (i, slot) in dest.iter_mut().enumerate() {
+        let mut at = i;
+        for _ in 0..code.len() {
+            match code.get(at) {
+                Some(Instr::Jump(next)) if (*next as usize) != at => at = *next as usize,
+                _ => break,
             }
-            at as Label
-        })
-        .collect();
+        }
+        *slot = at as Label;
+    }
     let mut changed = false;
     for instr in code.iter_mut() {
         for_each_label(instr, |l| {
@@ -904,12 +980,21 @@ fn pushed_constant(instr: &Instr) -> Option<Option<i32>> {
 }
 
 /// One sweep, reporting whether it changed anything.
-fn optimize_once(code: &mut Vec<Instr>, lines: &mut Vec<u32>, offsets: &mut Vec<u32>) -> bool {
+fn optimize_once(
+    code: &mut Vec<Instr>,
+    lines: &mut Vec<u32>,
+    offsets: &mut Vec<u32>,
+    labels: &mut [Label],
+    flags: &mut [bool],
+) -> bool {
     if code.is_empty() {
         return false;
     }
-    let threaded = thread_jumps(code);
-    let mut is_target = vec![false; code.len() + 1];
+    let n = code.len();
+    let threaded = thread_jumps(code, &mut labels[..n]);
+    let flags = &mut flags[..2 * n + 1];
+    flags.fill(false);
+    let (is_target, remove) = flags.split_at_mut(n + 1);
     for instr in code.iter_mut() {
         for_each_label(instr, |l| {
             if let Some(slot) = is_target.get_mut(*l as usize) {
@@ -918,8 +1003,7 @@ fn optimize_once(code: &mut Vec<Instr>, lines: &mut Vec<u32>, offsets: &mut Vec<
         });
     }
 
-    let mut remove = vec![false; code.len()];
-    mark_unreachable(code, &is_target, &mut remove);
+    mark_unreachable(code, is_target, remove);
     // An interior instruction reached from elsewhere makes the match unsafe.
     let free = |from: usize, to: usize| (from..=to).all(|i| !is_target[i]);
     let mut i = 0;
@@ -1016,6 +1100,16 @@ fn optimize_once(code: &mut Vec<Instr>, lines: &mut Vec<u32>, offsets: &mut Vec<
                         continue;
                     }
                 }
+            }
+        }
+        if free(i + 1, i + 1) {
+            if let (Instr::LoadArg(arg), Instr::SetLocal(local) | Instr::InitLocal(local)) =
+                (code[i], code[i + 1])
+            {
+                code[i] = Instr::BindArgument { arg, local };
+                remove[i + 1] = true;
+                i += 2;
+                continue;
             }
         }
         // `x.name`, which the two halves of would otherwise pass through the
@@ -1118,6 +1212,7 @@ fn optimize_once(code: &mut Vec<Instr>, lines: &mut Vec<u32>, offsets: &mut Vec<
                 let fused = match code[i] {
                     Instr::GetLocal(local) => Some(Instr::BinOpLocal { op, local }),
                     Instr::Int(imm) => Some(Instr::BinOpInt { op, imm }),
+                    Instr::Const(index) => Some(Instr::BinOpConst { op, index }),
                     _ => None,
                 };
                 if let Some(fused) = fused {
@@ -1151,7 +1246,7 @@ fn optimize_once(code: &mut Vec<Instr>, lines: &mut Vec<u32>, offsets: &mut Vec<
         // `x++` with its result discarded, once the sequence below has taken
         // the discarding away.
         if i + 3 < code.len() && free(i + 1, i + 3) {
-            if let (Instr::GetLocal(from), Instr::ToNumber, Instr::Step(up), Instr::SetLocal(to)) =
+            if let (Instr::GetLocal(from), Instr::ToNumeric, Instr::Step(up), Instr::SetLocal(to)) =
                 (&code[i], &code[i + 1], &code[i + 2], &code[i + 3])
             {
                 if from == to {
@@ -1201,7 +1296,7 @@ fn optimize_once(code: &mut Vec<Instr>, lines: &mut Vec<u32>, offsets: &mut Vec<
 
     // Where each old index ends up. A jump to a removed instruction lands on
     // whatever follows it, which is where control would have arrived anyway.
-    let mut moved = vec![0u32; code.len() + 1];
+    let moved = &mut labels[..=n];
     let mut next = 0u32;
     for (old, slot) in moved.iter_mut().enumerate() {
         *slot = next;
@@ -1271,6 +1366,7 @@ pub(crate) fn int_binop(op: BinKind, x: i32, y: i32) -> Option<i32> {
     match op {
         BinKind::Add => x.checked_add(y),
         BinKind::Sub => x.checked_sub(y),
+        BinKind::Mul if (x == 0 && y < 0) || (y == 0 && x < 0) => None,
         BinKind::Mul => x.checked_mul(y),
         BinKind::BitAnd => Some(x & y),
         BinKind::BitOr => Some(x | y),
@@ -1314,7 +1410,7 @@ fn int_rem(x: i32, y: i32) -> Option<i32> {
     Some(r)
 }
 /// The binary operator an instruction stands for, if it is one.
-fn bin_kind(instr: &Instr) -> Option<BinKind> {
+pub(crate) fn bin_kind(instr: &Instr) -> Option<BinKind> {
     Some(match instr {
         Instr::Add => BinKind::Add,
         Instr::Sub => BinKind::Sub,
@@ -1347,7 +1443,7 @@ pub enum CmpOp {
 }
 
 /// The comparison an instruction stands for, if it is one.
-fn cmp_op(instr: &Instr) -> Option<CmpOp> {
+pub(crate) fn cmp_op(instr: &Instr) -> Option<CmpOp> {
     Some(match instr {
         Instr::Lt => CmpOp::Lt,
         Instr::Le => CmpOp::Le,

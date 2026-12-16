@@ -424,6 +424,9 @@ fn constructor(ctx: &mut Context, _this: &Value, args: &[Value], _m: i32) -> JsR
         return ctx.throw_type("the Promise executor must be callable");
     }
     let promise = ctx.new_promise();
+    let fallback = promise.borrow().proto().cloned();
+    let proto = ctx.prototype_from_new_target(fallback)?;
+    promise.borrow_mut().set_proto(proto);
     let (resolve, reject) = ctx.promise_resolving_functions(&promise);
     // An executor that throws rejects the promise, unless it already settled.
     if let Err(e) = ctx.call(executor, Value::Undefined, &[resolve, reject.clone()]) {

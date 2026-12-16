@@ -41,6 +41,7 @@ pub fn install(ctx: &mut Context) {
     ctx.define_method(&proto, "at", at, 1, 0);
     ctx.define_method(&proto, "flat", flat, 0, 0);
     ctx.define_method(&proto, "toString", to_string, 0, 0);
+    ctx.define_method(&proto, "toLocaleString", to_locale_string, 0, 0);
     ctx.define_method(&proto, "copyWithin", copy_within, 2, 0);
     ctx.define_method(&proto, "flatMap", flat_map, 1, 0);
     // The ES2023 change-by-copy methods, which return a new array rather than
@@ -96,11 +97,11 @@ pub fn install(ctx: &mut Context) {
 }
 
 // Magic values distinguishing the shared implementations.
-const FORWARD: i32 = 0;
+pub(crate) const FORWARD: i32 = 0;
 const BACKWARD: i32 = 1;
-const FOR_EACH: i32 = 0;
-const MAP: i32 = 1;
-const FILTER: i32 = 2;
+pub(crate) const FOR_EACH: i32 = 0;
+pub(crate) const MAP: i32 = 1;
+pub(crate) const FILTER: i32 = 2;
 const FIND: i32 = 3;
 const FIND_INDEX: i32 = 4;
 const SOME: i32 = 5;
@@ -158,7 +159,12 @@ fn set_subclass_prototype(ctx: &mut Context, arr: &Gc<JsObject>) -> JsResult<()>
 ///
 /// The walk is a loop rather than a recursion: a chain of proxies can be as
 /// long as memory allows, and a revoked one ends it with a `TypeError`.
-fn is_array(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(super) fn is_array(
+    ctx: &mut Context,
+    _this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
     let Some(Value::Object(start)) = args.first() else {
         return Ok(Value::Bool(false));
     };
@@ -187,7 +193,7 @@ fn of(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult
 }
 
 /// `Array.from`.
-fn from(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+fn from(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
     let source = args.first().cloned().unwrap_or(Value::Undefined);
     let mapper = args.get(1).cloned().unwrap_or(Value::Undefined);
     if !mapper.is_undefined() && !ctx.is_callable(&mapper) {
@@ -195,29 +201,104 @@ fn from(ctx: &mut Context, _this: &Value, args: &[Value], _magic: i32) -> JsResu
     }
     let this_arg = args.get(2).cloned().unwrap_or(Value::Undefined);
 
-    // Prefer the iterator protocol; fall back to the array-like protocol.
+    // Perform mapping and CreateDataProperty while consuming the source,
+    // so observable writes and iterator closing occur in source order.
     let sym = ctx.well_known.get(WellKnownSymbol::Iterator).clone();
-    let iter_method = ctx.get_property(&source, &PropKey::Sym(sym))?;
-    let items = if !iter_method.is_nullish() {
-        ctx.iterate_to_vec(&source)?
-    } else {
-        ctx.array_like_to_vec(&source)?
-    };
-
-    let mut out = Vec::with_capacity(items.len());
-    for (i, item) in items.into_iter().enumerate() {
-        let v = if mapper.is_undefined() {
-            item
-        } else {
-            ctx.call(
-                mapper.clone(),
-                this_arg.clone(),
-                &[item, Value::Int(i as i32)],
-            )?
-        };
-        out.push(v);
+    let iter = ctx.get_property(&source, &PropKey::Sym(sym))?;
+    let array_like = iter.is_nullish();
+    if !array_like && !ctx.is_callable(&iter) {
+        return ctx.throw_type("invalid iterator");
     }
-    Ok(Value::Object(ctx.new_array_from(out)))
+    let source = if array_like {
+        Value::Object(ctx.to_object(&source)?)
+    } else {
+        source
+    };
+    let len = if array_like {
+        ctx.length_of(&source)?
+    } else {
+        0
+    };
+    let custom = ctx.is_constructor(this)
+        && !matches!(this,Value::Object(o) if ctx.intrinsics.array_constructor.as_ref().is_some_and(|a|Gc::ptr_eq(a,o)));
+    let target = if custom {
+        let args = [Value::number(len as f64)];
+        Some(ctx.construct(this.clone(), if array_like { &args } else { &[] })?)
+    } else {
+        if len > u32::MAX as u64 {
+            return Err(ctx.range_error("invalid array length"));
+        }
+        None
+    };
+    let record = if array_like {
+        None
+    } else {
+        let it = ctx.call(iter, source.clone(), &[])?;
+        if !it.is_object() {
+            return ctx.throw_type("iterator expected");
+        }
+        Some(super::iterator::get_iterator_direct(ctx, it)?)
+    };
+    let mut out = Vec::with_capacity(if custom { 0 } else { len.min(4096) as usize });
+    let mut i = 0;
+    loop {
+        if i % 256 == 255 && !ctx.tick() {
+            return Err(ctx.instruction_limit());
+        }
+        let next = match &record {
+            Some(rec) => super::iterator::step(ctx, rec)?,
+            None if i < len => Some(ctx.get_property(&source, &index_key(i))?),
+            None => None,
+        };
+        let Some(item) = next else { break };
+        let result = (|| -> JsResult<()> {
+            if i >= 9_007_199_254_740_991 {
+                return ctx.throw_type("array-like length exceeded");
+            }
+            let v = if mapper.is_undefined() {
+                item
+            } else {
+                ctx.call(
+                    mapper.clone(),
+                    this_arg.clone(),
+                    &[item, Value::number(i as f64)],
+                )?
+            };
+            if let Some(Value::Object(o)) = &target {
+                let desc = crate::object::PropertyDescriptor {
+                    value: Some(v),
+                    writable: Some(true),
+                    configurable: Some(true),
+                    enumerable: Some(true),
+                    ..Default::default()
+                };
+                if !ctx.define_property(o, &index_key(i), desc, true)? {
+                    return ctx.throw_type("cannot define array element");
+                }
+            } else {
+                out.push(v)
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            if let Some(rec) = &record {
+                let _ = super::iterator::close(ctx, &rec.iterator, true);
+            }
+            return Err(err);
+        }
+        i += 1;
+    }
+    if let Some(result) = target {
+        ctx.set_property(
+            &result,
+            &PropKey::Str(ctx.names.length.clone()),
+            Value::number(i as f64),
+            true,
+        )?;
+        Ok(result)
+    } else {
+        Ok(Value::Object(ctx.new_array_from(out)))
+    }
 }
 
 /// Read `this` as an array-like into a vector.
@@ -280,8 +361,13 @@ fn species_target(
     let Value::Object(o) = original else {
         return Ok(None);
     };
+    if crate::vm::registers::default_array_species(ctx, original) {
+        return Ok(None);
+    }
     // Only a real array asks its constructor.
-    if o.borrow().array().is_none() {
+    if o.borrow().array().is_none()
+        && !is_array(ctx, &Value::Undefined, core::slice::from_ref(original), 0)?.to_boolean()
+    {
         return Ok(None);
     }
     let Some(array_ctor) = ctx.intrinsics.array_constructor.clone() else {
@@ -361,6 +447,7 @@ fn array_from_slots(ctx: &mut Context, slots: Vec<Option<Value>>) -> Gc<JsObject
 /// count for every element, to find one.
 fn search_dense(
     this: &Value,
+    length: usize,
     positions: Sweep,
     target: &Value,
     same_value_zero: bool,
@@ -370,7 +457,7 @@ fn search_dense(
     };
     let b = o.borrow();
     let a = b.array()?;
-    if !a.dense {
+    if !a.dense || a.elements.len() != length {
         return None;
     }
     for i in positions {
@@ -387,21 +474,12 @@ fn search_dense(
     Some(None)
 }
 
-/// How long an array-like is, without reading its elements.
-fn dense_len(this: &Value) -> Option<usize> {
-    let Value::Object(o) = this else {
-        return None;
-    };
-    let b = o.borrow();
-    let a = b.array()?;
-    a.dense.then_some(a.elements.len())
-}
-
 /// A run of indices in one direction or the other.
 ///
 /// The methods that walk an array backwards need the same loop as the ones
 /// that walk it forwards, and a `Vec` of the indices they mean to visit is a
 /// whole array's worth of allocation to say `for i in 0..len`.
+#[derive(Clone)]
 pub(crate) enum Sweep {
     Forward(core::ops::Range<usize>),
     Backward(core::iter::Rev<core::ops::Range<usize>>),
@@ -457,15 +535,46 @@ fn set_elements(ctx: &mut Context, this: &Value, values: Vec<Value>) -> JsResult
 }
 
 /// `Array.prototype.push`.
-fn push(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
-    // A dense array appends without reading the whole thing first.
+pub(crate) fn push(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
+    // A prototype may supply an indexed setter. Only bypass ordinary
+    // [[Set]] when every appended index is provably free.
+    let this = &Value::Object(ctx.to_object(this)?);
     if let Value::Object(o) = this {
         let appended = {
             let mut b = o.borrow_mut();
+            let clear = b.is_extensible()
+                && b.array().is_some_and(|a| {
+                    let first = a.length as usize;
+                    a.length_writable
+                        && first.saturating_add(args.len()) <= u32::MAX as usize
+                        && args.len() <= 16
+                        && {
+                            let mut proto = b.proto().cloned();
+                            for _ in 0..8 {
+                                let Some(p) = proto.take() else { return true };
+                                let Ok(obj) = p.try_borrow() else {
+                                    return false;
+                                };
+                                if !matches!(obj.class, ClassId::Object | ClassId::Array)
+                                    || (first..first + args.len())
+                                        .any(|i| obj.has_own(&PropKey::Index(i as u32)))
+                                {
+                                    return false;
+                                }
+                                proto = obj.proto().cloned();
+                            }
+                            proto.is_none()
+                        }
+                });
             match b.array_mut() {
                 // The dense form only describes the array while its elements
                 // account for the whole length.
-                Some(a) if a.dense && a.length as usize == a.elements.len() => {
+                Some(a) if clear && a.dense && a.length as usize == a.elements.len() => {
                     a.elements.extend_from_slice(args);
                     a.length = a.elements.len() as u32;
                     Some(a.length)
@@ -478,6 +587,9 @@ fn push(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResul
         }
     }
     let mut len = ctx.length_of(this)?;
+    if len.saturating_add(args.len() as u64) > (1u64 << 53) - 1 {
+        return ctx.throw_type("array-like length exceeds the safe integer limit");
+    }
     for v in args {
         ctx.set_property(this, &index_key(len), v.clone(), true)?;
         len += 1;
@@ -493,12 +605,20 @@ fn push(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResul
 }
 
 /// `Array.prototype.pop`.
-fn pop(ctx: &mut Context, this: &Value, _args: &[Value], _magic: i32) -> JsResult<Value> {
+pub(crate) fn pop(
+    ctx: &mut Context,
+    this: &Value,
+    _args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
+    let this = &Value::Object(ctx.to_object(this)?);
     if let Value::Object(o) = this {
         let popped = {
             let mut b = o.borrow_mut();
             match b.array_mut() {
-                Some(a) if a.dense => {
+                Some(a)
+                    if a.dense && a.length_writable && a.elements.len() == a.length as usize =>
+                {
                     let v = a.elements.pop();
                     a.length = a.elements.len() as u32;
                     Some(v)
@@ -523,7 +643,7 @@ fn pop(ctx: &mut Context, this: &Value, _args: &[Value], _magic: i32) -> JsResul
     let key = index_key(len - 1);
     let v = ctx.get_property(this, &key)?;
     if let Value::Object(o) = this {
-        ctx.delete_property(o, &key, false)?;
+        ctx.delete_property(o, &key, true)?;
     }
     ctx.set_property(
         this,
@@ -572,25 +692,79 @@ fn relative_index(value: f64, len: usize) -> usize {
 
 /// `Array.prototype.slice`.
 fn slice(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
-    // A slice of an array keeps its shape: where there was no element there
-    // is still none.
-    let items = elements_present(ctx, this)?;
-    let len = items.len();
-    let start = match args.first() {
-        Some(v) if !v.is_undefined() => relative_index(ctx.to_integer_or_infinity(v)?, len),
-        _ => 0,
-    };
+    let source = Value::Object(ctx.to_object(this)?);
+    let len =
+        usize::try_from(ctx.length_of(&source)?).map_err(|_| ctx.range_error("invalid length"))?;
+    let start = relative_index(
+        ctx.to_integer_or_infinity(args.first().unwrap_or(&Value::Undefined))?,
+        len,
+    );
     let end = match args.get(1) {
         Some(v) if !v.is_undefined() => relative_index(ctx.to_integer_or_infinity(v)?, len),
         _ => len,
     };
-    let out = if start < end {
-        items[start..end].to_vec()
-    } else {
-        Vec::new()
+    let count = end.saturating_sub(start);
+    let target = species_target(ctx, &source, count)?;
+    if target.is_none() && count > u32::MAX as usize {
+        return ctx.throw_range("invalid array length");
+    }
+    let out = target.unwrap_or_else(|| ctx.new_array());
+    for (i, k) in (start..end).enumerate() {
+        if let Some(v) = present(ctx, &source, k)? {
+            create_at(ctx, &out, i as u64, v)?;
+        }
+    }
+    let out = Value::Object(out);
+    ctx.set_property(
+        &out,
+        &PropKey::Str(ctx.names.length.clone()),
+        Value::number(count as f64),
+        true,
+    )?;
+    Ok(out)
+}
+
+/// HasProperty and Get at visit time. Never snapshot the entire receiver:
+/// a prior callback, proxy trap or species constructor may change its shape.
+fn present(ctx: &mut Context, source: &Value, index: usize) -> JsResult<Option<Value>> {
+    if index % 256 == 255 && !ctx.tick() {
+        return Err(ctx.instruction_limit());
+    }
+    let Value::Object(o) = source else {
+        return ctx.throw_type("expected object");
     };
-    let n = out.len();
-    species_result(ctx, this, out, n)
+    if let Some(v) = o
+        .borrow()
+        .array()
+        .filter(|a| a.dense)
+        .and_then(|a| a.elements.get(index))
+        .cloned()
+    {
+        return Ok(Some(v));
+    }
+    let key = index_key(index as u64);
+    if ctx.has_property(o, &key)? {
+        ctx.get_property(source, &key).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn create_at(ctx: &mut Context, out: &Gc<JsObject>, i: u64, v: Value) -> JsResult<()> {
+    if i >= 9_007_199_254_740_991 {
+        return ctx.throw_type("array-like length exceeded");
+    }
+    let desc = crate::object::PropertyDescriptor {
+        value: Some(v),
+        writable: Some(true),
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..Default::default()
+    };
+    if !ctx.define_property(out, &index_key(i), desc, true)? {
+        return ctx.throw_type("cannot define element");
+    }
+    Ok(())
 }
 
 /// `Array.prototype.splice`.
@@ -639,6 +813,24 @@ fn sort(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResul
     if this.is_nullish() {
         return ctx.throw_type("Array.prototype method called on null or undefined");
     }
+    let this = &Value::Object(ctx.to_object(this)?);
+    if let Value::Object(obj) = this {
+        let mut b = obj.borrow_mut();
+        // Fully populated dense elements are ordinary writable data.
+        // The numeric comparator is proven pure and the sort commits only
+        // if the complete merge tree fits before the next interrupt.
+        if b.class == ClassId::Array && b.is_extensible() {
+            if let Some(a) = b.array_mut() {
+                if a.dense
+                    && a.length as usize == a.elements.len()
+                    && a.length_writable
+                    && numeric_sort(ctx, &mut a.elements, &comparator).is_some()
+                {
+                    return Ok(this.clone());
+                }
+            }
+        }
+    }
     // A hole is neither compared nor written back: the sorted values fill the
     // front and the rest of the array is deleted, so the holes end up at the
     // end rather than becoming `undefined`.
@@ -664,7 +856,9 @@ fn sort(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResul
 
     // A merge sort, because it is stable and because the comparator can throw,
     // which a comparison-based library sort has no way to propagate.
-    present = merge_sort(ctx, present, &comparator)?;
+    if numeric_sort(ctx, &mut present, &comparator).is_none() {
+        present = merge_sort(ctx, present, &comparator)?;
+    }
     let kept = present.len() + undefined;
     present.resize(kept, Value::Undefined);
     for (i, v) in present.into_iter().enumerate() {
@@ -676,6 +870,95 @@ fn sort(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResul
         }
     }
     Ok(this.clone())
+}
+
+/// Pure numeric difference comparators need no per-comparison call frame.
+/// Mirror the ordinary merge tree (including NaN ties) so both stable order
+/// and the number of charged bytecodes are independent of the fast path.
+fn numeric_sort(ctx: &mut Context, items: &mut Vec<Value>, comparator: &Value) -> Option<()> {
+    use crate::bytecode::{BinKind, Instr::*};
+    use crate::object::{CtorKind, FunctionData, ObjectData};
+    if !(4..=1024).contains(&items.len()) {
+        return None;
+    }
+    let func = comparator.as_object()?.try_borrow().ok()?;
+    let ObjectData::Function(FunctionData::Script {
+        closure,
+        ctor: CtorKind::None | CtorKind::Constructor,
+    }) = &func.data
+    else {
+        return None;
+    };
+    let f = &closure.func;
+    let [BindArgument { arg: 0, local: a }, BindArgument { arg: 1, local: b }, LocalBinOpLocal {
+        op: BinKind::Sub,
+        left,
+        right,
+    }, Return] = f.code.as_slice()
+    else {
+        return None;
+    };
+    if !f.register_code.enabled()
+        || f.uses_arguments
+        || f.num_boxes != 0
+        || f.kind.is_generator()
+        || f.kind.is_async()
+        || f.has_direct_eval
+        || f.is_derived_constructor
+        || !closure.with_scopes.is_empty()
+    {
+        return None;
+    }
+    let descending = if a == left && b == right {
+        false
+    } else if a == right && b == left {
+        true
+    } else {
+        return None;
+    };
+    fn sort_indices(order: &mut [usize], scratch: &mut [usize], values: &[f64], desc: bool) -> u64 {
+        let len = order.len();
+        if len < 2 {
+            return 0;
+        }
+        let mid = len / 2;
+        let mut comparisons = sort_indices(&mut order[..mid], scratch, values, desc)
+            + sort_indices(&mut order[mid..], scratch, values, desc);
+        let (mut i, mut j) = (0, mid);
+        for dest in &mut scratch[..len] {
+            let right = if i == mid {
+                true
+            } else if j == len {
+                false
+            } else {
+                comparisons += 1;
+                let (a, b) = (values[order[i]], values[order[j]]);
+                if desc {
+                    a < b
+                } else {
+                    a > b
+                }
+            };
+            if right {
+                *dest = order[j];
+                j += 1
+            } else {
+                *dest = order[i];
+                i += 1
+            }
+        }
+        order.copy_from_slice(&scratch[..len]);
+        comparisons
+    }
+    let values: Vec<_> = items.iter().map(Value::as_f64).collect::<Option<_>>()?;
+    let mut order: Vec<_> = (0..items.len()).collect();
+    let mut scratch = vec![0; items.len()];
+    let comparisons = sort_indices(&mut order, &mut scratch, &values, descending);
+    if !ctx.tick_precharged(6 * comparisons) {
+        return None;
+    }
+    *items = order.into_iter().map(|i| items[i].clone()).collect();
+    Some(())
 }
 
 fn merge_sort(ctx: &mut Context, items: Vec<Value>, comparator: &Value) -> JsResult<Vec<Value>> {
@@ -785,24 +1068,64 @@ fn join(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResul
 }
 
 fn join_inner(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
-    let items = elements(ctx, this)?;
+    let source = Value::Object(ctx.to_object(this)?);
+    let len = ctx.length_of(&source)?;
     let sep = match args.first() {
         Some(v) if !v.is_undefined() => ctx.to_js_string(v)?,
         _ => ctx.intern(","),
     };
     let mut sb = crate::string::StringBuilder::new();
-    for (i, v) in items.iter().enumerate() {
+    for i in 0..len {
         if i > 0 {
             sb.push_js_string(&sep);
         }
-        // `null` and `undefined` contribute the empty string.
-        if v.is_nullish() {
-            continue;
+        let v = read_at(ctx, &source, i)?;
+        if !v.is_nullish() {
+            let text = ctx.to_js_string(&v)?;
+            sb.push_js_string(&text);
         }
-        let s = ctx.to_js_string(v)?;
-        sb.push_js_string(&s);
     }
     Ok(Value::Str(sb.finish()))
+}
+
+/// The non-Intl operation invokes each method before reading the next
+/// element. Share the recursion guard with join, including exceptional exits.
+fn to_locale_string(
+    ctx: &mut Context,
+    this: &Value,
+    _args: &[Value],
+    _magic: i32,
+) -> JsResult<Value> {
+    let obj = ctx.to_object(this)?;
+    let id = obj.addr();
+    let array = Value::Object(obj);
+    let len = ctx.length_of(&array)?;
+    if ctx.joining.contains(&id) {
+        return Ok(Value::Str(JsString::empty()));
+    }
+    ctx.joining.push(id);
+    let result = (|| {
+        let key = PropKey::Str(ctx.intern("toLocaleString"));
+        let mut text = crate::string::StringBuilder::new();
+        for i in 0..len {
+            if i % 256 == 255 && !ctx.tick() {
+                return Err(ctx.instruction_limit());
+            }
+            if i != 0 {
+                text.push_char(',');
+            }
+            let item = ctx.get_property(&array, &index_key(i))?;
+            if !item.is_nullish() {
+                let method = ctx.get_property(&item, &key)?;
+                let formatted = ctx.call(method, item, &[])?;
+                let part = ctx.to_js_string(&formatted)?;
+                text.push_js_string(&part);
+            }
+        }
+        Ok(Value::Str(text.finish()))
+    })();
+    ctx.joining.pop();
+    result
 }
 
 /// `Array.prototype.toString`, which defers to `join`.
@@ -818,21 +1141,37 @@ fn to_string(ctx: &mut Context, this: &Value, _args: &[Value], _magic: i32) -> J
 
 /// `Array.prototype.indexOf` and `lastIndexOf`.
 fn index_of(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
-    // The arguments are converted first, since that can run script, and only
-    // then is the array looked at.
-    // `indexOf` passes over an index with no element: a hole is not an
-    // element that happens to be `undefined`.
-    let target = args.first().cloned().unwrap_or(Value::Undefined);
-    let dense = dense_len(this);
-    let items = match dense {
-        Some(_) => Vec::new(),
-        None => elements_present(ctx, this)?,
+    search(ctx, this, args, magic == FORWARD, false)
+}
+
+fn includes(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+    search(ctx, this, args, true, true)
+}
+
+// Read length once before converting fromIndex. Conversion may shrink
+// the receiver, expose inherited indices or change its representation.
+fn search(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    forward: bool,
+    includes: bool,
+) -> JsResult<Value> {
+    let source = Value::Object(ctx.to_object(this)?);
+    let len =
+        usize::try_from(ctx.length_of(&source)?).map_err(|_| ctx.range_error("invalid length"))?;
+    let target = args.first().unwrap_or(&Value::Undefined);
+    let result = |found: Option<usize>| {
+        if includes {
+            Value::Bool(found.is_some())
+        } else {
+            found.map_or(Value::Int(-1), |i| Value::number(i as f64))
+        }
     };
-    let len = dense.unwrap_or(items.len());
     if len == 0 {
-        return Ok(Value::Int(-1));
+        return Ok(result(None));
     }
-    let positions = if magic == FORWARD {
+    let positions = if forward {
         let from = match args.get(1) {
             Some(v) => relative_index(ctx.to_integer_or_infinity(v)?, len),
             None => 0,
@@ -856,126 +1195,256 @@ fn index_of(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsRe
         };
         Sweep::new(0..from + 1, false)
     };
-    // `indexOf` uses strict equality, so `NaN` is never found.
-    if let Some(found) = search_dense(this, positions, &target, false) {
-        return Ok(match found {
-            Some(i) => Value::number(i as f64),
-            None => Value::Int(-1),
-        });
+    if let Some(found) = search_dense(&source, len, positions.clone(), target, includes) {
+        return Ok(result(found));
     }
-    for i in Sweep::new(0..len, magic == FORWARD) {
-        let Some(v) = &items[i] else { continue };
-        if Value::strict_equals(v, &target) {
-            return Ok(Value::number(i as f64));
+    for i in positions {
+        let hit = if includes {
+            let v = read_at(ctx, &source, i as u64)?;
+            Value::same_value_zero(&v, target)
+        } else {
+            present(ctx, &source, i)?.is_some_and(|v| Value::strict_equals(&v, target))
+        };
+        if hit {
+            return Ok(result(Some(i)));
         }
     }
-    Ok(Value::Int(-1))
+    Ok(result(None))
 }
 
-/// `Array.prototype.includes`, which unlike `indexOf` does find `NaN`.
-fn includes(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
-    let target = args.first().cloned().unwrap_or(Value::Undefined);
-    let dense = dense_len(this);
-    let items = match dense {
-        Some(_) => Vec::new(),
-        None => elements(ctx, this)?,
-    };
-    let len = dense.unwrap_or(items.len());
-    let from = match args.get(1) {
-        Some(v) => relative_index(ctx.to_integer_or_infinity(v)?, len),
-        None => 0,
-    };
-    if let Some(found) = search_dense(this, Sweep::new(from..len, true), &target, true) {
-        return Ok(Value::Bool(found.is_some()));
+/// Unconditional Get, including holes and inherited indices.
+fn read_at(ctx: &mut Context, source: &Value, index: u64) -> JsResult<Value> {
+    if index % 256 == 255 && !ctx.tick() {
+        return Err(ctx.instruction_limit());
     }
-    Ok(Value::Bool(
-        items
-            .iter()
-            .skip(from)
-            .any(|v| Value::same_value_zero(v, &target)),
-    ))
+    if let Value::Object(o) = source {
+        if let Some(v) = o
+            .borrow()
+            .array()
+            .filter(|a| a.dense)
+            .and_then(|a| a.elements.get(usize::try_from(index).ok()?))
+            .cloned()
+        {
+            return Ok(v);
+        }
+    }
+    ctx.get_property(source, &index_key(index))
 }
 
 /// `Array.prototype.at`.
 fn at(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
-    let items = elements(ctx, this)?;
-    let n = match args.first() {
-        Some(v) => ctx.to_integer_or_infinity(v)?,
-        None => 0.0,
-    };
-    let idx = if n < 0.0 { items.len() as f64 + n } else { n };
-    if idx < 0.0 || idx >= items.len() as f64 {
+    let source = Value::Object(ctx.to_object(this)?);
+    let len = ctx.length_of(&source)? as f64;
+    let n = ctx.to_integer_or_infinity(args.first().unwrap_or(&Value::Undefined))?;
+    let k = if n < 0.0 { len + n } else { n };
+    if k < 0.0 || k >= len {
         return Ok(Value::Undefined);
     }
-    Ok(items[idx as usize].clone())
+    ctx.get_property(&source, &index_key(k as u64))
 }
 
 /// `Array.prototype.flat`.
 fn flat(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+    let source = Value::Object(ctx.to_object(this)?);
+    let len =
+        usize::try_from(ctx.length_of(&source)?).map_err(|_| ctx.range_error("invalid length"))?;
     let depth = match args.first() {
         Some(v) if !v.is_undefined() => ctx.to_integer_or_infinity(v)?,
         _ => 1.0,
     };
-    let items = elements(ctx, this)?;
-    let mut out = Vec::new();
-    flatten(ctx, items, depth, &mut out)?;
-    Ok(Value::Object(ctx.new_array_from(out)))
-}
-
-fn flatten(ctx: &mut Context, items: Vec<Value>, depth: f64, out: &mut Vec<Value>) -> JsResult<()> {
-    for v in items {
-        let is_array = matches!(&v, Value::Object(o) if o.borrow().class == ClassId::Array);
-        if depth >= 1.0 && is_array {
-            let inner = ctx.array_like_to_vec(&v)?;
-            flatten(ctx, inner, depth - 1.0, out)?;
+    let out = species_target(ctx, &source, 0)?.unwrap_or_else(|| ctx.new_array());
+    // FlattenIntoArray observes each HasProperty/Get before the next one.
+    // An explicit stack also keeps deep inputs off the native call stack.
+    let mut pending = vec![(source, 0usize, len, depth)];
+    let mut at = 0;
+    while let Some((array, i, length, depth)) = pending.last_mut() {
+        if *i == *length {
+            pending.pop();
+            continue;
+        }
+        let index = *i;
+        *i += 1;
+        let Some(v) = present(ctx, array, index)? else {
+            continue;
+        };
+        if *depth >= 1.0
+            && is_array(ctx, &Value::Undefined, core::slice::from_ref(&v), 0)?.to_boolean()
+        {
+            let child_depth = *depth - 1.;
+            if !ctx.tick() {
+                return Err(ctx.instruction_limit());
+            }
+            if pending.len() >= 16384 {
+                return ctx.throw_range("array nesting too deep");
+            }
+            let n = usize::try_from(ctx.length_of(&v)?)
+                .map_err(|_| ctx.range_error("invalid length"))?;
+            pending.push((v, 0, n, child_depth));
         } else {
-            out.push(v);
+            create_at(ctx, &out, at, v)?;
+            at += 1;
         }
     }
-    Ok(())
+    Ok(Value::Object(out))
 }
 
 /// The callback-taking methods, which differ only in what they do with each
 /// result.
-fn iterative(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+pub(crate) fn iterative(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
+    // Length is observable and precedes validation of the callback.
+    let boxed;
+    let this = if this.is_object() {
+        this
+    } else {
+        boxed = Value::Object(ctx.to_object(this)?);
+        &boxed
+    };
+    let len = usize::try_from(ctx.length_of(this)?)
+        .map_err(|_| ctx.range_error("invalid array length"))?;
     let callback = args.first().cloned().unwrap_or(Value::Undefined);
     if !ctx.is_callable(&callback) {
         return ctx.throw_type("the callback must be callable");
     }
     let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
-    let items = elements_present(ctx, this)?;
-    let len = items.len();
 
+    if matches!(magic, FIND | SOME) {
+        if let Some(value) =
+            crate::vm::registers::find_field(ctx, this, &callback, len, magic == SOME)
+        {
+            return Ok(value);
+        }
+    }
     // The `findLast` family walks backwards.
+    if matches!(magic, EVERY | SOME) {
+        if let Some(ok) = crate::vm::registers::predicate(ctx, this, &callback, len, magic == EVERY)
+        {
+            return Ok(Value::Bool(ok));
+        }
+    }
     let backwards = matches!(magic, FIND_LAST | FIND_LAST_INDEX);
+    let mut retry = if magic == FOR_EACH { 0 } else { usize::MAX };
+    let mut done = 0;
     let order = Sweep::new(0..len, !backwards);
 
     // `forEach` and its relatives do not visit an index that has no element;
     // the `find` family does, and sees `undefined` there.
     let skips_holes = matches!(magic, FOR_EACH | MAP | FILTER | SOME | EVERY);
-    // `map` gives back an array of the same shape, hole for hole.
-    let mut mapped: Vec<Option<Value>> = if magic == MAP {
-        vec![None; len]
+    // Species construction can change the source. For default arrays, transfer
+    // the dense vector directly; materialize sparse storage only at a hole.
+    let make = matches!(magic, MAP | FILTER);
+    let mut target = if make {
+        species_target(ctx, this, if magic == MAP { len } else { 0 })?
+    } else {
+        None
+    };
+    if make && target.is_none() && len == 0 {
+        return Ok(Value::Object(
+            ctx.take_array().unwrap_or_else(|| ctx.new_array()),
+        ));
+    }
+    let ordinary_map = magic == MAP && target.is_none();
+    if ordinary_map {
+        if let Some(result) = crate::vm::registers::map_numbers(ctx, this, &callback, len) {
+            return Ok(result);
+        }
+    }
+    if make && target.is_none() {
+        if let Some(result) =
+            crate::vm::registers::collect_fields(ctx, this, &callback, len, ordinary_map)
+        {
+            return Ok(result);
+        }
+    }
+    if ordinary_map && len > u32::MAX as usize {
+        return ctx.throw_range("invalid array length");
+    }
+    let mut mapped = if make && target.is_none() {
+        Vec::with_capacity(len.min(4096))
     } else {
         Vec::new()
     };
+    let mut kept = 0;
     for i in order {
-        let v = match items[i].clone() {
+        if i < done {
+            continue;
+        }
+        if i == retry && len - i >= 4 {
+            // On a poll or a guard failure, run the first uncommitted
+            // callback normally. It can mutate the remaining array.
+            match crate::vm::registers::for_each(ctx, this, &callback, len, i) {
+                None => retry = usize::MAX,
+                Some(0) => retry = i.saturating_add(4),
+                Some(n) => {
+                    done = i + n;
+                    retry = done.saturating_add(1);
+                    continue;
+                }
+            }
+        }
+        if i % 256 == 255 && !ctx.tick() {
+            return Err(ctx.instruction_limit());
+        }
+        // Only length is snapshotted. A callback may delete or replace the next value.
+        let direct = match this {
+            Value::Object(o) if i < u32::MAX as usize => o.borrow().indexed_data(i as u32, 8),
+            _ => None,
+        };
+        let value = match direct {
             Some(v) => v,
-            None if skips_holes => continue,
+            None => {
+                let key = index_key(i as u64);
+                if skips_holes && matches!(this,Value::Object(o) if !ctx.has_property(o,&key)?) {
+                    None
+                } else {
+                    Some(ctx.get_property(this, &key)?)
+                }
+            }
+        };
+        let v = match value {
+            Some(v) => v,
+            None if skips_holes => {
+                if ordinary_map && target.is_none() {
+                    target = Some(ctx.new_array_from(core::mem::take(&mut mapped)));
+                }
+                continue;
+            }
             None => Value::Undefined,
         };
-        let r = ctx.call(
+        let saved = if matches!(magic, FILTER | FIND | FIND_LAST) {
+            v.clone()
+        } else {
+            Value::Undefined
+        };
+        let r = ctx.call_array_callback(
             callback.clone(),
             this_arg.clone(),
-            &[v.clone(), Value::number(i as f64), this.clone()],
+            [v, Value::number(i as f64), this.clone()],
         )?;
+        let v = saved;
         match magic {
             FOR_EACH => {}
-            MAP => mapped[i] = Some(r),
-            FILTER => {
-                if r.to_boolean() {
-                    mapped.push(Some(v));
+            MAP | FILTER if magic == MAP || r.to_boolean() => {
+                let item = if magic == MAP { r } else { v };
+                if let Some(out) = &target {
+                    if ordinary_map {
+                        // The fresh default result is private until map returns.
+                        // Its final length is set once, including trailing holes.
+                        ctx.define_own(
+                            out,
+                            PropKey::Index(i as u32),
+                            Property::data(item, PropFlags::C_W_E),
+                        );
+                    } else {
+                        create_at(ctx, out, if magic == MAP { i as u64 } else { kept }, item)?;
+                    }
+                    kept += 1;
+                } else {
+                    mapped.push(item);
                 }
             }
             FIND | FIND_LAST => {
@@ -1003,8 +1472,22 @@ fn iterative(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsR
     Ok(match magic {
         // `map` builds a result as long as the original; `filter` starts
         // empty and takes what it keeps.
-        MAP => species_result(ctx, this, mapped, len)?,
-        FILTER => species_result(ctx, this, mapped, 0)?,
+        MAP | FILTER => {
+            if let Some(out) = target {
+                let out = Value::Object(out);
+                if ordinary_map {
+                    ctx.set_property(
+                        &out,
+                        &PropKey::Str(ctx.names.length.clone()),
+                        Value::number(len as f64),
+                        true,
+                    )?;
+                }
+                out
+            } else {
+                Value::Object(ctx.new_array_from(mapped))
+            }
+        }
         FIND | FIND_LAST => Value::Undefined,
         FIND_INDEX | FIND_LAST_INDEX => Value::Int(-1),
         SOME => Value::Bool(false),
@@ -1014,40 +1497,35 @@ fn iterative(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsR
 }
 
 /// `Array.prototype.reduce` and `reduceRight`.
-fn reduce(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+pub(crate) fn reduce(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
+    let source = Value::Object(ctx.to_object(this)?);
+    let len =
+        usize::try_from(ctx.length_of(&source)?).map_err(|_| ctx.range_error("invalid length"))?;
     let callback = args.first().cloned().unwrap_or(Value::Undefined);
     if !ctx.is_callable(&callback) {
         return ctx.throw_type("the callback must be callable");
     }
-    // `reduce` passes over an index with no element rather than folding
-    // `undefined` into the accumulator.
-    let items = elements_present(ctx, this)?;
-    let len = items.len();
-    let mut iter = Sweep::new(0..len, magic == FORWARD).filter(|i| items[*i].is_some());
-    let mut acc = match args.get(1) {
-        Some(v) => v.clone(),
-        None => {
-            // With no initial value the first element seeds the accumulator,
-            // and an empty array is an error rather than `undefined`.
-            match iter.next().and_then(|i| items[i].clone()) {
-                Some(v) => v,
-                None => return ctx.throw_type("reduce of an empty array with no initial value"),
-            }
-        }
-    };
-    for i in iter {
-        acc = ctx.call(
-            callback.clone(),
-            Value::Undefined,
-            &[
-                acc,
-                items[i].clone().unwrap_or(Value::Undefined),
-                Value::number(i as f64),
-                this.clone(),
-            ],
-        )?;
+    let mut acc = args.get(1).cloned();
+    for i in Sweep::new(0..len, magic == FORWARD) {
+        let Some(v) = present(ctx, &source, i)? else {
+            continue;
+        };
+        acc = Some(if let Some(prev) = acc {
+            ctx.call(
+                callback.clone(),
+                Value::Undefined,
+                &[prev, v, Value::number(i as f64), source.clone()],
+            )?
+        } else {
+            v
+        });
     }
-    Ok(acc)
+    acc.ok_or_else(|| ctx.type_error("reduce of an empty array with no initial value"))
 }
 
 /// `Array.prototype.copyWithin`.
@@ -1086,24 +1564,40 @@ fn copy_within(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> 
 
 /// `Array.prototype.flatMap`.
 fn flat_map(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
+    let source = Value::Object(ctx.to_object(this)?);
+    let len =
+        usize::try_from(ctx.length_of(&source)?).map_err(|_| ctx.range_error("invalid length"))?;
     let callback = args.first().cloned().unwrap_or(Value::Undefined);
     if !ctx.is_callable(&callback) {
         return ctx.throw_type("the callback must be callable");
     }
-    let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
-    let items = elements(ctx, this)?;
-    let mut mapped = Vec::with_capacity(items.len());
-    for (i, v) in items.iter().enumerate() {
-        mapped.push(ctx.call(
+    let receiver = args.get(1).cloned().unwrap_or(Value::Undefined);
+    let out = species_target(ctx, &source, 0)?.unwrap_or_else(|| ctx.new_array());
+    let mut at = 0;
+    for i in 0..len {
+        let Some(v) = present(ctx, &source, i)? else {
+            continue;
+        };
+        let mapped = ctx.call_array_callback(
             callback.clone(),
-            this_arg.clone(),
-            &[v.clone(), Value::number(i as f64), this.clone()],
-        )?);
+            receiver.clone(),
+            [v, Value::number(i as f64), source.clone()],
+        )?;
+        if is_array(ctx, &Value::Undefined, core::slice::from_ref(&mapped), 0)?.to_boolean() {
+            let n = usize::try_from(ctx.length_of(&mapped)?)
+                .map_err(|_| ctx.range_error("invalid length"))?;
+            for j in 0..n {
+                if let Some(item) = present(ctx, &mapped, j)? {
+                    create_at(ctx, &out, at, item)?;
+                    at += 1;
+                }
+            }
+        } else {
+            create_at(ctx, &out, at, mapped)?;
+            at += 1;
+        }
     }
-    // Exactly one level is flattened.
-    let mut out = Vec::new();
-    flatten(ctx, mapped, 1.0, &mut out)?;
-    Ok(Value::Object(ctx.new_array_from(out)))
+    Ok(Value::Object(out))
 }
 
 fn to_sorted(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
@@ -1111,7 +1605,15 @@ fn to_sorted(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> Js
     if !comparator.is_undefined() && !ctx.is_callable(&comparator) {
         return ctx.throw_type("the comparison function must be callable");
     }
-    let items = elements(ctx, this)?;
+    let obj = Value::Object(ctx.to_object(this)?);
+    let len = ctx.length_of(&obj)?;
+    if len > u32::MAX as u64 {
+        return ctx.throw_range("invalid array length");
+    }
+    let mut items = Vec::with_capacity(len.min(4096) as usize);
+    for i in 0..len {
+        items.push(ctx.get_property(&obj, &index_key(i))?)
+    }
     let (present, undefined): (Vec<Value>, Vec<Value>) =
         items.into_iter().partition(|v| !v.is_undefined());
     let mut sorted = merge_sort(ctx, present, &comparator)?;
@@ -1120,46 +1622,157 @@ fn to_sorted(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> Js
 }
 
 fn to_reversed(ctx: &mut Context, this: &Value, _args: &[Value], _magic: i32) -> JsResult<Value> {
-    let mut items = elements(ctx, this)?;
-    items.reverse();
+    let source = Value::Object(ctx.to_object(this)?);
+    let len = ctx.length_of(&source)?;
+    let mut items = copy_storage(ctx, len)?;
+    for i in (0..len).rev() {
+        items.push(read_at(ctx, &source, i)?);
+    }
     Ok(Value::Object(ctx.new_array_from(items)))
+}
+
+fn copy_storage(ctx: &mut Context, len: u64) -> JsResult<Vec<Value>> {
+    if len > u32::MAX as u64 {
+        return ctx.throw_range("invalid array length");
+    }
+    Ok(Vec::with_capacity(len.min(4096) as usize))
 }
 
 fn to_spliced(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
-    let mut items = elements(ctx, this)?;
-    let len = items.len();
-    let start = match args.first() {
-        Some(v) => relative_index(ctx.to_integer_or_infinity(v)?, len),
-        None => 0,
+    let source = Value::Object(ctx.to_object(this)?);
+    let len = ctx.length_of(&source)?;
+    let n = ctx.to_integer_or_infinity(args.first().unwrap_or(&Value::Undefined))?;
+    let start = if n < 0.0 {
+        (len as f64 + n).max(0.0) as u64
+    } else {
+        (n as u64).min(len)
     };
-    let delete_count = match args.get(1) {
+    let delete = match args.get(1) {
         None if args.is_empty() => 0,
         None => len - start,
-        Some(v) => {
-            let n = ctx.to_integer_or_infinity(v)?;
-            (n.max(0.0) as usize).min(len - start)
-        }
+        Some(v) => (ctx.to_integer_or_infinity(v)? as u64).min(len - start),
     };
-    items.splice(start..start + delete_count, args.iter().skip(2).cloned());
+    let size = len - delete + args.len().saturating_sub(2) as u64;
+    if size > 9_007_199_254_740_991 {
+        return ctx.throw_type("array-like length exceeded");
+    }
+    let mut items = copy_storage(ctx, size)?;
+    for i in 0..start {
+        items.push(read_at(ctx, &source, i)?);
+    }
+    items.extend(args.iter().skip(2).cloned());
+    for i in start + delete..len {
+        items.push(read_at(ctx, &source, i)?);
+    }
     Ok(Value::Object(ctx.new_array_from(items)))
 }
 
-/// `Array.prototype.with`, which replaces one element by copy.
+/// `Array.prototype.with` skips the replaced index entirely.
 fn array_with(ctx: &mut Context, this: &Value, args: &[Value], _magic: i32) -> JsResult<Value> {
-    let mut items = elements(ctx, this)?;
-    let len = items.len() as f64;
+    let source = Value::Object(ctx.to_object(this)?);
+    let len = ctx.length_of(&source)?;
     let n = ctx.to_integer_or_infinity(args.first().unwrap_or(&Value::Undefined))?;
-    let i = if n < 0.0 { len + n } else { n };
-    if i < 0.0 || i >= len {
+    let at = if n < 0.0 { len as f64 + n } else { n };
+    if at < 0.0 || at >= len as f64 {
         return ctx.throw_range("the index is out of range");
     }
-    items[i as usize] = args.get(1).cloned().unwrap_or(Value::Undefined);
+    let mut items = copy_storage(ctx, len)?;
+    for i in 0..len {
+        items.push(if i == at as u64 {
+            args.get(1).cloned().unwrap_or(Value::Undefined)
+        } else {
+            read_at(ctx, &source, i)?
+        });
+    }
     Ok(Value::Object(ctx.new_array_from(items)))
 }
 
 // ---------------------------------------------------------------------------
 // The array iterator
 // ---------------------------------------------------------------------------
+
+// Fast iteration is only valid with the built-in iterator, next and
+// return protocol. Never invoke a getter while inspecting the descriptors.
+pub(crate) fn standard_iteration(ctx: &Context, array: &JsObject) -> bool {
+    standard_row(ctx, array, false)
+}
+
+// Only the first row in an interrupt-free span needs to check the
+// shared prototype chain. Check identity and own overrides on every row.
+pub(crate) fn standard_row(ctx: &Context, array: &JsObject, prototype_checked: bool) -> bool {
+    fn original(v: Option<&Value>, expected: crate::object::NativeFn, tag: i32) -> bool {
+        let Some(Value::Object(obj)) = v else {
+            return false;
+        };
+        matches!(&obj.borrow().data,ObjectData::Function(crate::object::FunctionData::Native{func,magic,..}) if *magic==tag && *func as usize == expected as usize)
+    }
+    let Some(proto) = array.proto() else {
+        return false;
+    };
+    if !ctx
+        .intrinsics
+        .array_prototype
+        .as_ref()
+        .is_some_and(|p| Gc::ptr_eq(p, proto))
+    {
+        return false;
+    }
+    let symbol = ctx.well_known.get(WellKnownSymbol::Iterator);
+    if array.props().borrowed_symbol(symbol).is_some() {
+        return false;
+    }
+    if prototype_checked {
+        return true;
+    }
+    if !original(
+        proto
+            .borrow()
+            .props()
+            .borrowed_symbol(symbol)
+            .and_then(|p| p.as_data()),
+        iterator_method,
+        ITER_VALUES,
+    ) {
+        return false;
+    }
+    let Some(it) = &ctx.intrinsics.array_iterator_prototype else {
+        return false;
+    };
+    // Borrow the short intrinsic chain in place. Only absence is useful:
+    // an accessor, proxy or changed return method needs IteratorClose.
+    let Ok(it) = it.try_borrow() else {
+        return false;
+    };
+    original(
+        it.props()
+            .borrowed_name(&ctx.names.next)
+            .and_then(|p| p.as_data()),
+        iterator_next,
+        0,
+    ) && no_close(&it, &ctx.names.r#return, 4)
+}
+
+fn no_close(o: &JsObject, close: &crate::string::JsStr, depth: u8) -> bool {
+    if !matches!(o.data, ObjectData::None | ObjectData::Array(_)) || o.props().contains_name(close)
+    {
+        return false;
+    }
+    match o.proto() {
+        None => true,
+        Some(p) if depth > 1 => p.try_borrow().is_ok_and(|b| no_close(&b, close, depth - 1)),
+        _ => false,
+    }
+}
+
+pub(crate) fn needs_close(ctx: &Context) -> bool {
+    ctx.intrinsics
+        .array_iterator_prototype
+        .as_ref()
+        .is_some_and(|p| {
+            !p.try_borrow()
+                .is_ok_and(|b| no_close(&b, &ctx.names.r#return, 4))
+        })
+}
 
 /// `keys`, `values` and `entries` all produce an array iterator.
 fn iterator_method(
@@ -1169,18 +1782,24 @@ fn iterator_method(
     magic: i32,
 ) -> JsResult<Value> {
     let obj = ctx.to_object(this)?;
+    Ok(iterator_at(ctx, obj, 0, magic))
+}
+
+pub(crate) fn values_at(ctx: &mut Context, obj: Gc<JsObject>, index: u64) -> Value {
+    iterator_at(ctx, obj, index, ITER_VALUES)
+}
+
+fn iterator_at(ctx: &mut Context, obj: Gc<JsObject>, index: u64, kind: i32) -> Value {
     let proto = ctx.intrinsics.array_iterator_prototype.clone();
-    let it = ctx.alloc_object(JsObject::with_data(
+    Value::Object(ctx.alloc_object(JsObject::with_data(
         ClassId::ArrayIterator,
         proto,
-        ObjectData::None,
-    ));
-    // The iteration state lives in non-enumerable own properties, which keeps
-    // the iterator ordinary while remaining invisible to script.
-    ctx.define_value(&it, "__target", Value::Object(obj), PropFlags::NONE);
-    ctx.define_value(&it, "__index", Value::Int(0), PropFlags::WRITABLE);
-    ctx.define_value(&it, "__kind", Value::Int(magic), PropFlags::NONE);
-    Ok(Value::Object(it))
+        ObjectData::ArrayIterator {
+            target: Value::Object(obj),
+            index,
+            kind,
+        },
+    )))
 }
 
 fn install_iterator_prototype(ctx: &mut Context) {
@@ -1208,21 +1827,45 @@ fn self_iterator(
 }
 
 fn iterator_next(ctx: &mut Context, this: &Value, _args: &[Value], _magic: i32) -> JsResult<Value> {
-    let target = ctx.get_property(this, &PropKey::from_string(&ctx.intern("__target")))?;
-    let index_key_name = PropKey::from_string(&ctx.intern("__index"));
-    let index = ctx.get_property(this, &index_key_name)?;
-    let kind = ctx.get_property(this, &PropKey::from_string(&ctx.intern("__kind")))?;
-    let i = ctx.to_length(&index)?;
-    let kind = ctx.to_int32(&kind)?;
-    let len = ctx.length_of(&target)?;
+    let Value::Object(obj) = this else {
+        return ctx.throw_type("incompatible array iterator");
+    };
+    let (target, i, kind) = {
+        let b = obj.borrow();
+        let ObjectData::ArrayIterator {
+            target,
+            index,
+            kind,
+        } = &b.data
+        else {
+            drop(b);
+            return ctx.throw_type("incompatible array iterator");
+        };
+        (target.clone(), *index, *kind)
+    };
+    let len = if target.is_undefined() {
+        0
+    } else if let Some(ty) = Context::typed_array_type(&target) {
+        let Value::Object(o) = &target else {
+            unreachable!()
+        };
+        super::typedarray::checked_length(ctx, o, ty, false)? as u64
+    } else {
+        ctx.length_of(&target)?
+    };
 
     let result = ctx.new_object();
     if i >= len {
+        if let ObjectData::ArrayIterator { target, .. } = &mut obj.borrow_mut().data {
+            *target = Value::Undefined;
+        }
         ctx.define_value(&result, "value", Value::Undefined, PropFlags::C_W_E);
         ctx.define_value(&result, "done", Value::Bool(true), PropFlags::C_W_E);
         return Ok(Value::Object(result));
     }
-    ctx.set_property(this, &index_key_name, Value::number((i + 1) as f64), true)?;
+    if let ObjectData::ArrayIterator { index, .. } = &mut obj.borrow_mut().data {
+        *index = i + 1;
+    }
 
     let value = match kind {
         ITER_KEYS => Value::number(i as f64),

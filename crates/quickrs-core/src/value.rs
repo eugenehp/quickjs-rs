@@ -42,6 +42,7 @@ impl Clone for Value {
     /// or a boolean that is a copy of sixteen bytes with nothing else to do.
     #[inline]
     fn clone(&self) -> Value {
+        count_event!("value_clone");
         match self {
             Value::Uninitialized => Value::Uninitialized,
             Value::Undefined => Value::Undefined,

@@ -44,6 +44,7 @@ fn make_slice(base: &JsStr, start: usize, len: usize) -> JsStr {
             len,
         },
         hash: SlotU32::new(0),
+        quoted_units: SlotU32::new(0),
     })
 }
 
@@ -60,6 +61,8 @@ pub struct JsString {
     repr: Repr,
     /// Lazily computed; 0 means "not yet computed".
     hash: SlotU32,
+    /// Encoded length including both quotes. Zero denotes an unmeasured string.
+    pub(crate) quoted_units: SlotU32,
 }
 
 /// Shared, immutable string handle. Strings cannot participate in reference
@@ -79,6 +82,7 @@ impl JsString {
         Ptr::new(JsString {
             repr: Repr::Latin1(bytes.into_boxed_slice()),
             hash: SlotU32::new(0),
+            quoted_units: SlotU32::new(0),
         })
     }
 
@@ -90,6 +94,7 @@ impl JsString {
             Ptr::new(JsString {
                 repr: Repr::Utf16(units.into_boxed_slice()),
                 hash: SlotU32::new(0),
+                quoted_units: SlotU32::new(0),
             })
         }
     }
@@ -100,6 +105,7 @@ impl JsString {
         Ptr::new(JsString {
             repr: Repr::Utf16(units.into_boxed_slice()),
             hash: SlotU32::new(0),
+            quoted_units: SlotU32::new(0),
         })
     }
 
@@ -238,6 +244,9 @@ impl JsString {
             if self.len() != s.len() {
                 return false;
             }
+            if let Repr::Latin1(bytes) = &self.repr {
+                return bytes.as_ref() == s.as_bytes();
+            }
             return s
                 .as_bytes()
                 .iter()
@@ -281,6 +290,51 @@ impl JsString {
                 JsString::from_utf16(u[start..end].to_vec())
             }
         }
+    }
+
+    /// Decimal integer concatenation without an intermediate heap
+    /// string. Keep code units intact, including lone UTF-16 surrogates.
+    pub(crate) fn concat_integer(text: &JsStr, value: i32, suffix: bool) -> Option<JsStr> {
+        let mut buf = [0u8; 11];
+        let mut start = buf.len();
+        let mut n = value.unsigned_abs();
+        loop {
+            start -= 1;
+            buf[start] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        if value < 0 {
+            start -= 1;
+            buf[start] = b'-';
+        }
+        let digits = &buf[start..];
+        let size = text.len().checked_add(digits.len())?;
+        if size > MAX_LENGTH {
+            return None;
+        }
+        if let Repr::Latin1(bytes) = &text.repr {
+            let mut result = Vec::with_capacity(size);
+            if suffix {
+                result.extend_from_slice(bytes);
+            }
+            result.extend_from_slice(digits);
+            if !suffix {
+                result.extend_from_slice(bytes);
+            }
+            return Some(Self::from_latin1(result));
+        }
+        let mut result = Vec::with_capacity(size);
+        if suffix {
+            text.append_to(&mut result);
+        }
+        result.extend(digits.iter().map(|&d| u16::from(d)));
+        if !suffix {
+            text.append_to(&mut result);
+        }
+        Some(Self::from_utf16(result))
     }
 
     pub fn concat(a: &JsStr, b: &JsStr) -> JsStr {
@@ -499,6 +553,14 @@ impl StringBuilder {
         self.len() == 0
     }
 
+    /// Roll back in code units, including across Latin-1 to UTF-16 promotion.
+    pub(crate) fn rollback(&mut self, checkpoint: usize) {
+        if self.wide {
+            self.utf16.truncate(checkpoint)
+        } else {
+            self.latin1.truncate(checkpoint)
+        }
+    }
     fn widen(&mut self) {
         if !self.wide {
             self.utf16 = self.latin1.iter().map(|&c| c as u16).collect();
@@ -599,7 +661,13 @@ impl StringBuilder {
         if self.wide {
             JsString::from_utf16(self.utf16)
         } else {
-            JsString::from_latin1(self.latin1)
+            // A short builder often has excess capacity. Copy to the
+            // exact layout instead of asking the OS heap to shrink in place.
+            if self.latin1.len() < self.latin1.capacity() && self.latin1.len() <= 128 {
+                JsString::from_latin1(self.latin1.as_slice().to_vec())
+            } else {
+                JsString::from_latin1(self.latin1)
+            }
         }
     }
 }

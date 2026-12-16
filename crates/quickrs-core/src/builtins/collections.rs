@@ -8,7 +8,7 @@
 use crate::context::Context;
 use crate::gc::Gc;
 use crate::names::WellKnownSymbol;
-use crate::object::{map_key, ClassId, JsObject, MapData, ObjectData, PropFlags};
+use crate::object::{ClassId, JsObject, MapData, ObjectData, PropFlags};
 use crate::sys::prelude::*;
 use crate::value::{JsResult, PropKey, Value};
 
@@ -85,6 +85,8 @@ fn install_one(ctx: &mut Context, kind: Kind) {
     if kind.keyed() {
         ctx.define_method(&proto, "get", get, 1, m);
         ctx.define_method(&proto, "set", add, 2, m);
+        ctx.define_method(&proto, "getOrInsert", get_or_insert, 2, m);
+        ctx.define_method(&proto, "getOrInsertComputed", get_or_insert_computed, 2, m);
     } else {
         ctx.define_method(&proto, "add", add, 1, m);
     }
@@ -93,8 +95,20 @@ fn install_one(ctx: &mut Context, kind: Kind) {
     if !kind.weak() {
         ctx.define_method(&proto, "clear", clear, 0, m);
         ctx.define_method(&proto, "forEach", for_each, 1, m);
-        ctx.define_accessor(&proto, "size", Some(size), None);
-        ctx.define_method(&proto, "keys", iterator_method, 0, m * 4 + ITER_KEYS);
+        let getter = ctx.new_native_function(size, "get size", 0, m);
+        let key = PropKey::from_string(&ctx.intern("size"));
+        ctx.define_own(
+            &proto,
+            key,
+            crate::object::Property::accessor(
+                Some(Value::Object(getter)),
+                None,
+                PropFlags::CONFIGURABLE,
+            ),
+        );
+        if kind == Kind::Map {
+            ctx.define_method(&proto, "keys", iterator_method, 0, m * 4 + ITER_KEYS);
+        }
         ctx.define_method(&proto, "values", iterator_method, 0, m * 4 + ITER_VALUES);
         ctx.define_method(&proto, "entries", iterator_method, 0, m * 4 + ITER_ENTRIES);
 
@@ -109,6 +123,14 @@ fn install_one(ctx: &mut Context, kind: Kind) {
             .get_own(&PropKey::from_string(&ctx.intern(default)))
             .and_then(|p| p.as_data().cloned())
             .expect("just installed");
+        if kind == Kind::Set {
+            let keys = PropKey::from_string(&ctx.intern("keys"));
+            ctx.define_own(
+                &proto,
+                keys,
+                crate::object::Property::data(f.clone(), PropFlags::C_W),
+            );
+        }
         let sym = ctx.well_known.get(WellKnownSymbol::Iterator).clone();
         ctx.define_own(
             &proto,
@@ -132,7 +154,13 @@ fn install_one(ctx: &mut Context, kind: Kind) {
     }
 
     super::set_to_string_tag(ctx, &proto, kind.name());
-    ctx.new_constructor(kind.name(), constructor, 0, &proto, m);
+    let ctor = ctx.new_constructor(kind.name(), constructor, 0, &proto, m);
+    if !kind.weak() {
+        super::install_species(ctx, &ctor);
+    }
+    if kind == Kind::Map {
+        ctx.define_method(&ctor, "groupBy", group_by, 2, 0);
+    }
 
     match kind {
         Kind::Map => ctx.intrinsics.map_prototype = Some(proto),
@@ -167,22 +195,180 @@ fn constructor(ctx: &mut Context, _this: &Value, args: &[Value], magic: i32) -> 
         }),
     ));
 
-    // An iterable argument seeds the collection.
-    if let Some(iterable) = args.first() {
-        if !iterable.is_nullish() {
-            let items = ctx.iterate_to_vec(iterable)?;
-            for item in items {
-                if kind.keyed() {
-                    let k = ctx.get_property(&item, &PropKey::Index(0))?;
-                    let v = ctx.get_property(&item, &PropKey::Index(1))?;
-                    insert(ctx, &obj, k, v, kind)?;
-                } else {
-                    insert(ctx, &obj, item.clone(), item, kind)?;
+    let target = Value::Object(obj);
+    if let Some(iterable) = args.first().filter(|v| !v.is_nullish()) {
+        // Fetch once, before opening the iterator. Subclasses can override
+        // the adder, including with a getter that mutates the input.
+        let key = PropKey::from_string(&ctx.intern(if kind.keyed() { "set" } else { "add" }));
+        let adder = ctx.get_property(&target, &key)?;
+        if !ctx.is_callable(&adder) {
+            return ctx.throw_type("collection adder must be callable");
+        }
+        if seed_dense(ctx, &target, iterable, &adder, kind) {
+            return Ok(target);
+        }
+        visit_items(ctx, iterable, |ctx, item, _| {
+            if kind.keyed() {
+                if !item.is_object() {
+                    return ctx.throw_type("expected a key-value entry");
                 }
+                let k = ctx.get_property(&item, &PropKey::Index(0))?;
+                let v = ctx.get_property(&item, &PropKey::Index(1))?;
+                ctx.call(adder.clone(), target.clone(), &[k, v])?;
+            } else {
+                ctx.call(adder.clone(), target.clone(), &[item])?;
             }
+            Ok(())
+        })?;
+    }
+    Ok(target)
+}
+
+/// No iterator or adder callbacks are observable in this path. Stage
+/// entries privately until every row passes, so a late accessor or a
+/// budget boundary can restart through the regular iterator exactly once.
+fn seed_dense(
+    ctx: &mut Context,
+    target: &Value,
+    source: &Value,
+    adder: &Value,
+    kind: Kind,
+) -> bool {
+    use crate::object::FunctionData;
+    let (Value::Object(dest), Value::Object(array), Value::Object(method)) =
+        (target, source, adder)
+    else {
+        return false;
+    };
+    if kind.weak()
+        || !matches!(&method.borrow().data,
+        ObjectData::Function(FunctionData::Native{func,magic,..})
+          if *func as usize == add as *const () as usize && *magic==kind.magic())
+    {
+        return false;
+    }
+    // Reading the adder may already have published and modified this object.
+    if !matches!(&dest.borrow().data,ObjectData::Map(m) if m.entries.is_empty()) {
+        return false;
+    }
+    let src = array.borrow();
+    let Some(a) = src.array() else { return false };
+    if !a.dense
+        || a.elements.len() != a.length as usize
+        || !super::array::standard_iteration(ctx, &src)
+    {
+        return false;
+    }
+    let charge = u64::from(a.length) / 256;
+    if charge > ctx.available_steps(1) || ctx.enter_call().is_err() {
+        return false;
+    }
+    ctx.leave_call();
+    let mut staged = MapData::default();
+    staged.entries.reserve(a.elements.len().min(256));
+    for item in &a.elements {
+        let (key, value) = if kind.keyed() {
+            let Value::Object(row) = item else {
+                return false;
+            };
+            let row = row.borrow();
+            let Some(pair) = row.array() else {
+                return false;
+            };
+            if !pair.dense || pair.elements.len() < 2 {
+                return false;
+            }
+            (
+                canonicalize(pair.elements[0].clone()),
+                pair.elements[1].clone(),
+            )
+        } else {
+            let key = canonicalize(item.clone());
+            (key.clone(), key)
+        };
+        if let Some(i) = staged.position(&key) {
+            staged.entries[i].as_mut().expect("live entry").1 = value;
+        } else {
+            staged.append_new(key, value);
         }
     }
-    Ok(Value::Object(obj))
+    if !ctx.tick_precharged(charge) {
+        return false;
+    }
+    dest.borrow_mut().data = ObjectData::Map(staged);
+    true
+}
+
+/// Fetch one item at a time. Failures in next/done/value do not close
+/// the iterator, but a failure in the consumer must run IteratorClose.
+fn visit_items(
+    ctx: &mut Context,
+    source: &Value,
+    mut visit: impl FnMut(&mut Context, Value, u64) -> JsResult<()>,
+) -> JsResult<()> {
+    use super::iterator;
+    let sym = ctx.well_known.get(WellKnownSymbol::Iterator).clone();
+    let method = ctx.get_property(source, &PropKey::Sym(sym))?;
+    if !ctx.is_callable(&method) {
+        return ctx.throw_type("value is not iterable");
+    }
+    let it = ctx.call(method, source.clone(), &[])?;
+    if !it.is_object() {
+        return ctx.throw_type("iterator must be an object");
+    }
+    let record = iterator::get_iterator_direct(ctx, it)?;
+    let mut i = 0;
+    while let Some(item) = iterator::step(ctx, &record)? {
+        if i % 256 == 255 && !ctx.tick() {
+            return Err(ctx.instruction_limit());
+        }
+        if let Err(error) = visit(ctx, item, i) {
+            let _ = iterator::close(ctx, &record.iterator, true);
+            return Err(error);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn group_by(ctx: &mut Context, _this: &Value, args: &[Value], _: i32) -> JsResult<Value> {
+    let source = args.first().unwrap_or(&Value::Undefined);
+    let callback = args.get(1).unwrap_or(&Value::Undefined);
+    if source.is_nullish() || !ctx.is_callable(callback) {
+        return ctx.throw_type("expected items and a callable grouping function");
+    }
+    // Neither the result nor its dense arrays escape before iteration
+    // finishes. No observable Map.set or Array.push lookup is permitted.
+    let mut groups = MapData::default();
+    visit_items(ctx, source, |ctx, item, index| {
+        if index >= (1u64 << 53) - 1 {
+            return ctx.throw_type("too many items to group");
+        }
+        let key = canonicalize(ctx.call(
+            callback.clone(),
+            Value::Undefined,
+            &[item.clone(), Value::number(index as f64)],
+        )?);
+        if let Some(slot) = groups.position(&key) {
+            let (_, value) = groups.entries[slot].as_ref().expect("live group");
+            let mut array = value.as_object().expect("group object").borrow_mut();
+            let data = array.array_mut().expect("group array");
+            if data.length == u32::MAX {
+                return ctx.throw_range("group exceeds array capacity");
+            }
+            data.elements.push(item);
+            data.length += 1;
+        } else {
+            let array = ctx.new_array_from(vec![item]);
+            groups.append_new(key, Value::Object(array));
+        }
+        Ok(())
+    })?;
+    Ok(Value::Object(ctx.new_object_with(
+        ClassId::Map,
+        ctx.intrinsics.map_prototype.clone(),
+        ObjectData::Map(groups),
+    )))
 }
 
 /// Check that `this` is the right kind of collection and return it.
@@ -217,25 +403,174 @@ fn insert(
     kind: Kind,
 ) -> JsResult<()> {
     check_weak_key(ctx, kind, &key)?;
-    let hash = map_key(&key);
     let mut b = obj.borrow_mut();
     let ObjectData::Map(m) = &mut b.data else {
         return Ok(());
     };
     // Re-setting an existing key updates the value and keeps its position.
-    if let Some(&i) = m.index.get(&hash) {
+    if let Some(i) = m.position(&key) {
         if let Some(Some(entry)) = m.entries.get_mut(i) {
             entry.1 = value;
             return Ok(());
         }
     }
-    m.index.insert(hash, m.entries.len());
-    m.entries.push(Some((key, value)));
-    m.live += 1;
+    m.append_new(key, value);
     Ok(())
 }
 
-fn add(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+/// Borrow the entry until the last plain read. Reject getters and exotic
+/// receivers before charging, so ordinary property access stays observable.
+pub(crate) fn read_field(
+    ctx: &mut Context,
+    receiver: &Value,
+    key: &Value,
+    field: &PropKey,
+    charge: u64,
+) -> Option<Value> {
+    let b = receiver.as_object()?.try_borrow().ok()?;
+    let ObjectData::Map(m) = &b.data else {
+        return None;
+    };
+    if b.class != ClassId::Map || m.weak {
+        return None;
+    }
+    let (_, value) = m.entries.get(m.position(key)?)?.as_ref()?;
+    let row = value.as_object()?.try_borrow().ok()?;
+    if row.class != ClassId::Object || !matches!(row.data, ObjectData::None) {
+        return None;
+    }
+    let result = row.props().get(field)?.as_data()?;
+    if result.is_uninitialized() || ctx.available_steps(charge) == 0 {
+        return None;
+    }
+    ctx.enter_call().ok()?;
+    ctx.leave_call();
+    ctx.tick_precharged(charge).then_some(())?;
+    Some(result.clone())
+}
+
+/// Replace the sole field of an unreachable prior record. No lookup
+/// survives a callback. The map entry stays in its original iteration
+/// position, and a live alias or weak observer always forces allocation.
+#[inline]
+pub(crate) fn replace_record(
+    ctx: &mut Context,
+    receiver: &Value,
+    key: &Value,
+    field: &PropKey,
+    value: &Value,
+    charge: u64,
+) -> Option<()> {
+    let b = receiver.as_object()?.try_borrow().ok()?;
+    let ObjectData::Map(m) = &b.data else {
+        return None;
+    };
+    if m.weak || b.class != ClassId::Map {
+        return None;
+    }
+    let Value::Int(_) = key else { return None };
+    let slot = m.position(key)?;
+    let (_, prev) = m.entries.get(slot)?.as_ref()?;
+    let cell = prev.as_object()?;
+    if !ctx.heap.owns_unique(cell) {
+        return None;
+    }
+    let mut old = cell.try_borrow_mut().ok()?;
+    if old.class != ClassId::Object
+        || !matches!(old.data, ObjectData::None)
+        || !old.is_extensible()
+        || old.uncatchable
+        || old.props().len() != 1
+        || !Gc::ptr_eq(old.proto()?, ctx.intrinsics.object_prototype.as_ref()?)
+    {
+        return None;
+    }
+    let prop = old.props_mut().get_mut(field)?;
+    if prop.flags != crate::object::PropFlags::C_W_E || !prop.as_data()?.is_number() {
+        return None;
+    }
+    ctx.enter_call().ok()?;
+    ctx.leave_call();
+    if !ctx.tick_precharged(charge) {
+        return None;
+    }
+    prop.value = crate::object::PropValue::Value(value.clone());
+    count_event!("map_record_update");
+    Some(())
+}
+
+/// Operations on an exact strong collection with non-observable arguments.
+/// No receiver coercion, callbacks, iteration or weak-key validation.
+pub(crate) fn direct_method(
+    ctx: &mut Context,
+    this: &Value,
+    func: crate::object::NativeFn,
+    magic: i32,
+    args: &[Value],
+) -> Option<Value> {
+    let ptr = func as usize;
+    let kind = Kind::from_magic(magic);
+    if kind.weak()
+        || !(ptr == get as *const () as usize
+            || ptr == has as *const () as usize
+            || ptr == delete as *const () as usize
+            || ptr == add as *const () as usize)
+    {
+        return None;
+    }
+    let obj = this.as_object()?;
+    let mut b = obj.try_borrow_mut().ok()?;
+    if b.class != kind.class() {
+        return None;
+    }
+    let ObjectData::Map(m) = &mut b.data else {
+        return None;
+    };
+    ctx.enter_call().ok()?;
+    let key = args.first().unwrap_or(&Value::Undefined);
+    if ptr == delete as *const () as usize {
+        let removed = m.remove(key);
+        let existed = removed.is_some();
+        if let Some((_, old)) = removed {
+            ctx.retire_record(old);
+        }
+        ctx.leave_call();
+        count_event!("direct_delete");
+        return Some(Value::Bool(existed));
+    }
+    let entry = m
+        .position(key)
+        .and_then(|i| m.entries.get_mut(i))
+        .and_then(Option::as_mut);
+    let result = if ptr == get as *const () as usize {
+        entry.map(|e| e.1.clone()).unwrap_or(Value::Undefined)
+    } else if ptr == has as *const () as usize {
+        Value::Bool(entry.is_some())
+    } else {
+        let value = if kind.keyed() {
+            args.get(1).unwrap_or(&Value::Undefined)
+        } else {
+            key
+        };
+        if let Some(e) = entry {
+            ctx.retire_record(core::mem::replace(&mut e.1, value.clone()));
+        } else {
+            let key = canonicalize(key.clone());
+            let value = if kind.keyed() {
+                value.clone()
+            } else {
+                key.clone()
+            };
+            m.append_new(key, value);
+        }
+        this.clone()
+    };
+    ctx.leave_call();
+    count_event!("direct_collection");
+    Some(result)
+}
+
+pub(crate) fn add(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
     let kind = Kind::from_magic(magic);
     let obj = this_collection(ctx, this, kind)?;
     let key = args.first().cloned().unwrap_or(Value::Undefined);
@@ -250,55 +585,89 @@ fn add(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<
     Ok(this.clone())
 }
 
-fn get(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+fn get_or_insert(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+    lookup_or_insert(ctx, this, args, Kind::from_magic(magic), false)
+}
+
+fn get_or_insert_computed(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    magic: i32,
+) -> JsResult<Value> {
+    lookup_or_insert(ctx, this, args, Kind::from_magic(magic), true)
+}
+
+fn lookup_or_insert(
+    ctx: &mut Context,
+    this: &Value,
+    args: &[Value],
+    kind: Kind,
+    computed: bool,
+) -> JsResult<Value> {
+    let obj = this_collection(ctx, this, kind)?;
+    let arg = args.get(1).unwrap_or(&Value::Undefined);
+    if computed && !ctx.is_callable(arg) {
+        return ctx.throw_type("expected a callable initializer");
+    }
+    let key = canonicalize(args.first().cloned().unwrap_or(Value::Undefined));
+    check_weak_key(ctx, kind, &key)?;
+    {
+        let b = obj.borrow();
+        if let ObjectData::Map(m) = &b.data {
+            if let Some(i) = m.position(&key) {
+                if let Some((_, value)) = &m.entries[i] {
+                    return Ok(value.clone());
+                }
+            }
+        }
+    }
+    // A callback can clear or repopulate the collection. Do not retain
+    // an entry index or a borrow across that call.
+    let value = if computed {
+        ctx.call(arg.clone(), Value::Undefined, core::slice::from_ref(&key))?
+    } else {
+        arg.clone()
+    };
+    insert(ctx, &obj, key, value.clone(), kind)?;
+    Ok(value)
+}
+
+pub(crate) fn get(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
     let kind = Kind::from_magic(magic);
     let obj = this_collection(ctx, this, kind)?;
-    let hash = map_key(args.first().unwrap_or(&Value::Undefined));
+    let key = args.first().unwrap_or(&Value::Undefined);
     let b = obj.borrow();
     let ObjectData::Map(m) = &b.data else {
         return Ok(Value::Undefined);
     };
-    Ok(m.index
-        .get(&hash)
-        .and_then(|&i| m.entries.get(i))
+    Ok(m.position(key)
+        .and_then(|i| m.entries.get(i))
         .and_then(|slot| slot.as_ref())
         .map(|e| e.1.clone())
         .unwrap_or(Value::Undefined))
 }
 
-fn has(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
+pub(crate) fn has(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
     let kind = Kind::from_magic(magic);
     let obj = this_collection(ctx, this, kind)?;
-    let hash = map_key(args.first().unwrap_or(&Value::Undefined));
+    let key = args.first().unwrap_or(&Value::Undefined);
     let b = obj.borrow();
     let ObjectData::Map(m) = &b.data else {
         return Ok(Value::Bool(false));
     };
-    Ok(Value::Bool(
-        m.index
-            .get(&hash)
-            .and_then(|&i| m.entries.get(i))
-            .is_some_and(|slot| slot.is_some()),
-    ))
+    Ok(Value::Bool(m.position(key).is_some()))
 }
 
 fn delete(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) -> JsResult<Value> {
     let kind = Kind::from_magic(magic);
     let obj = this_collection(ctx, this, kind)?;
-    let hash = map_key(args.first().unwrap_or(&Value::Undefined));
+    let key = args.first().unwrap_or(&Value::Undefined);
     let mut b = obj.borrow_mut();
     let ObjectData::Map(m) = &mut b.data else {
         return Ok(Value::Bool(false));
     };
-    let Some(i) = m.index.remove(&hash) else {
-        return Ok(Value::Bool(false));
-    };
-    // Tombstone rather than remove, so live iterators keep their positions.
-    let existed = m.entries.get_mut(i).map(|slot| slot.take()).is_some();
-    if existed {
-        m.live -= 1;
-    }
-    Ok(Value::Bool(existed))
+    Ok(Value::Bool(m.remove(key).is_some()))
 }
 
 fn clear(ctx: &mut Context, this: &Value, _args: &[Value], magic: i32) -> JsResult<Value> {
@@ -306,21 +675,13 @@ fn clear(ctx: &mut Context, this: &Value, _args: &[Value], magic: i32) -> JsResu
     let obj = this_collection(ctx, this, kind)?;
     let mut b = obj.borrow_mut();
     if let ObjectData::Map(m) = &mut b.data {
-        // Every slot is tombstoned so that iterators created before the clear
-        // simply run out rather than seeing stale entries.
-        for slot in m.entries.iter_mut() {
-            *slot = None;
-        }
-        m.index.clear();
-        m.live = 0;
+        m.clear_live();
     }
     Ok(Value::Undefined)
 }
 
-fn size(ctx: &mut Context, this: &Value, _args: &[Value], _magic: i32) -> JsResult<Value> {
-    let Value::Object(o) = this else {
-        return ctx.throw_type("not a collection");
-    };
+fn size(ctx: &mut Context, this: &Value, _args: &[Value], magic: i32) -> JsResult<Value> {
+    let o = this_collection(ctx, this, Kind::from_magic(magic))?;
     let b = o.borrow();
     let ObjectData::Map(m) = &b.data else {
         return ctx.throw_type("not a collection");
@@ -437,7 +798,13 @@ fn iterator_next(ctx: &mut Context, this: &Value, _args: &[Value], _magic: i32) 
             break e;
         }
     };
-    ctx.set_property(this, &index_name, Value::number(i as f64), true)?;
+    // Once exhausted the iterator stays done even if the collection grows.
+    let next = if entry.is_some() {
+        i as f64
+    } else {
+        9_007_199_254_740_991.0
+    };
+    ctx.set_property(this, &index_name, Value::number(next), true)?;
 
     let result = ctx.new_object();
     match entry {
@@ -513,26 +880,38 @@ fn set_record(ctx: &mut Context, v: &Value) -> JsResult<SetLike> {
     })
 }
 
-/// Every live key of a `Set`, in insertion order.
-fn set_keys(obj: &Gc<JsObject>) -> Vec<Value> {
-    let b = obj.borrow();
-    match &b.data {
-        ObjectData::Map(m) => m
-            .entries
-            .iter()
-            .filter_map(|e| e.as_ref().map(|(k, _)| k.clone()))
-            .collect(),
-        _ => Vec::new(),
+/// Keep only the cursor across user calls. Deleted entries are tombstones,
+/// and entries added by a callback follow the original insertion order.
+fn live_keys(obj: &Gc<JsObject>) -> impl Iterator<Item = Value> + '_ {
+    let mut i = 0;
+    core::iter::from_fn(move || {
+        let b = obj.borrow();
+        let ObjectData::Map(m) = &b.data else {
+            return None;
+        };
+        while let Some(entry) = m.entries.get(i) {
+            i += 1;
+            if let Some((key, _)) = entry {
+                return Some(key.clone());
+            }
+        }
+        None
+    })
+}
+
+fn copy_set(obj: &Gc<JsObject>) -> MapData {
+    let mut result = MapData::default();
+    result.entries.reserve(set_size(obj));
+    for key in live_keys(obj) {
+        result.append_new(key.clone(), key);
     }
+    result
 }
 
 fn set_has(obj: &Gc<JsObject>, key: &Value) -> bool {
     let b = obj.borrow();
     match &b.data {
-        ObjectData::Map(m) => m
-            .index
-            .get(&map_key(key))
-            .is_some_and(|i| m.entries[*i].is_some()),
+        ObjectData::Map(m) => m.position(key).is_some(),
         _ => false,
     }
 }
@@ -545,18 +924,79 @@ fn set_size(obj: &Gc<JsObject>) -> usize {
     }
 }
 
-/// Build the `Set` a set operation returns.
-fn new_set(ctx: &mut Context, keys: Vec<Value>) -> JsResult<Value> {
+fn new_set(ctx: &mut Context, data: MapData) -> JsResult<Value> {
     let proto = ctx.intrinsics.set_prototype.clone();
-    let obj = ctx.alloc_object(JsObject::with_data(
+    Ok(Value::Object(ctx.new_object_with(
         ClassId::Set,
         proto,
-        ObjectData::Map(MapData::default()),
-    ));
-    for k in keys {
-        insert(ctx, &obj, k.clone(), k, Kind::Set)?;
+        ObjectData::Map(data),
+    )))
+}
+
+// Only operations that always exhaust their iterator may bypass the
+// result objects. Short-circuit consumers must still observe return().
+enum FullKeys {
+    Dense(Gc<JsObject>, usize),
+    Custom(super::iterator::IterRecord),
+}
+
+impl FullKeys {
+    fn next(&mut self, ctx: &mut Context) -> JsResult<Option<Value>> {
+        match self {
+            Self::Custom(record) => next_key(ctx, record),
+            Self::Dense(obj, cursor) => {
+                let b = obj.borrow();
+                let ObjectData::Map(m) = &b.data else {
+                    unreachable!("verified set")
+                };
+                while let Some(item) = m.entries.get(*cursor) {
+                    *cursor += 1;
+                    if let Some((key, _)) = item {
+                        return Ok(Some(key.clone()));
+                    }
+                }
+                Ok(None)
+            }
+        }
     }
-    Ok(Value::Object(obj))
+}
+
+fn full_keys(ctx: &mut Context, other: &SetLike) -> JsResult<FullKeys> {
+    use crate::object::FunctionData;
+    let original = |v: &Value, expected: crate::object::NativeFn, tag: i32| {
+        let Some(obj) = v.as_object() else {
+            return false;
+        };
+        matches!(&obj.borrow().data,ObjectData::Function(FunctionData::Native{func,magic,..}) if *func as usize==expected as usize && *magic==tag)
+    };
+    if let Some(obj) = other.object.as_object() {
+        let plain = obj.borrow().class == ClassId::Set
+            && matches!(&obj.borrow().data,ObjectData::Map(m) if !m.weak)
+            && original(
+                &other.keys,
+                iterator_method,
+                Kind::Set.magic() * 4 + ITER_VALUES,
+            )
+            && ctx
+                .intrinsics
+                .set_iterator_prototype
+                .as_ref()
+                .is_some_and(|proto| {
+                    let b = proto.borrow();
+                    b.props()
+                        .get(&PropKey::Str(ctx.names.next.clone()))
+                        .and_then(|p| p.as_data())
+                        .is_some_and(|v| original(v, iterator_next, 0))
+                });
+        if plain {
+            // Both native calls occur at the same depth. No script runs
+            // between the guarded method read and the end of the walk.
+            ctx.enter_call()?;
+            ctx.leave_call();
+            return Ok(FullKeys::Dense(obj.clone(), 0));
+        }
+    }
+    open_keys(ctx, other).map(FullKeys::Custom)
 }
 
 /// Open the set-like's `keys()` iterator.
@@ -588,16 +1028,6 @@ fn next_key(
     Ok(Some(canonicalize(v)))
 }
 
-/// Drain a set-like's `keys()` iterator.
-fn other_keys(ctx: &mut Context, other: &SetLike) -> JsResult<Vec<Value>> {
-    let record = open_keys(ctx, other)?;
-    let mut out = Vec::new();
-    while let Some(v) = next_key(ctx, &record)? {
-        out.push(v);
-    }
-    Ok(out)
-}
-
 /// `-0` is stored as `+0`, so that the two are one key.
 // The guard, not the `Value::Float(0.0)` pattern clippy suggests: that pattern
 // matches `-0.0` as well, by an equality rule a reader has to already know,
@@ -615,84 +1045,74 @@ fn set_operation(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) ->
     let other = set_record(ctx, args.first().unwrap_or(&Value::Undefined))?;
 
     match magic {
-        UNION => {
-            let mut keys = set_keys(&me);
-            for k in other_keys(ctx, &other)? {
-                keys.push(k);
+        UNION | SYMMETRIC_DIFFERENCE => {
+            let mut record = full_keys(ctx, &other)?;
+            let mut result = copy_set(&me);
+            while let Some(k) = record.next(ctx)? {
+                if magic == SYMMETRIC_DIFFERENCE && set_has(&me, &k) {
+                    result.remove(&k);
+                } else if result.position(&k).is_none() {
+                    result.append_new(k.clone(), k);
+                }
             }
-            new_set(ctx, keys)
+            new_set(ctx, result)
         }
 
         INTERSECTION => {
-            // Whichever side is smaller is the one iterated, so the work is
-            // proportional to the smaller set.
-            let mut keys = Vec::new();
+            let mut result = MapData::default();
             if (set_size(&me) as f64) <= other.size {
-                for k in set_keys(&me) {
+                for k in live_keys(&me) {
                     let found = ctx.call(
                         other.has.clone(),
                         other.object.clone(),
                         core::slice::from_ref(&k),
                     )?;
-                    // `has` may have mutated this set, so the membership is
-                    // rechecked before the key is kept.
-                    if found.to_boolean() && set_has(&me, &k) {
-                        keys.push(k);
+                    if found.to_boolean() && result.position(&k).is_none() {
+                        result.append_new(k.clone(), k);
                     }
                 }
             } else {
-                for k in other_keys(ctx, &other)? {
-                    if set_has(&me, &k) {
-                        keys.push(k);
+                let mut record = full_keys(ctx, &other)?;
+                while let Some(k) = record.next(ctx)? {
+                    if set_has(&me, &k) && result.position(&k).is_none() {
+                        result.append_new(k.clone(), k);
                     }
                 }
             }
-            new_set(ctx, keys)
+            new_set(ctx, result)
         }
 
         DIFFERENCE => {
-            let mut keys = Vec::new();
-            if (set_size(&me) as f64) <= other.size {
-                for k in set_keys(&me) {
-                    let found = ctx.call(
-                        other.has.clone(),
-                        other.object.clone(),
-                        core::slice::from_ref(&k),
-                    )?;
-                    if !found.to_boolean() {
-                        keys.push(k);
+            // Difference walks a snapshot even if the other side changes us.
+            let mut result = copy_set(&me);
+            if (result.live as f64) <= other.size {
+                for i in 0..result.entries.len() {
+                    let k = result.entries[i].as_ref().expect("dense copy").0.clone();
+                    if ctx
+                        .call(
+                            other.has.clone(),
+                            other.object.clone(),
+                            core::slice::from_ref(&k),
+                        )?
+                        .to_boolean()
+                    {
+                        result.remove(&k);
                     }
                 }
             } else {
-                let drop: Vec<Value> = other_keys(ctx, &other)?;
-                for k in set_keys(&me) {
-                    if !drop.iter().any(|d| Value::same_value_zero(d, &k)) {
-                        keys.push(k);
-                    }
+                let mut record = full_keys(ctx, &other)?;
+                while let Some(k) = record.next(ctx)? {
+                    result.remove(&k);
                 }
             }
-            new_set(ctx, keys)
-        }
-
-        SYMMETRIC_DIFFERENCE => {
-            let theirs = other_keys(ctx, &other)?;
-            let mut keys: Vec<Value> = set_keys(&me)
-                .into_iter()
-                .filter(|k| !theirs.iter().any(|t| Value::same_value_zero(t, k)))
-                .collect();
-            for k in theirs {
-                if !set_has(&me, &k) {
-                    keys.push(k);
-                }
-            }
-            new_set(ctx, keys)
+            new_set(ctx, result)
         }
 
         IS_SUBSET_OF => {
             if (set_size(&me) as f64) > other.size {
                 return Ok(Value::Bool(false));
             }
-            for k in set_keys(&me) {
+            for k in live_keys(&me) {
                 let found = ctx.call(other.has.clone(), other.object.clone(), &[k])?;
                 if !found.to_boolean() {
                     return Ok(Value::Bool(false));
@@ -719,7 +1139,7 @@ fn set_operation(ctx: &mut Context, this: &Value, args: &[Value], magic: i32) ->
 
         _ => {
             if (set_size(&me) as f64) <= other.size {
-                for k in set_keys(&me) {
+                for k in live_keys(&me) {
                     let found = ctx.call(other.has.clone(), other.object.clone(), &[k])?;
                     if found.to_boolean() {
                         return Ok(Value::Bool(false));

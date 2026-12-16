@@ -260,7 +260,7 @@ fn get_iterator_flattenable(
 }
 
 /// Pull one value. `Ok(None)` means the iterator is finished.
-fn step(ctx: &mut Context, record: &IterRecord) -> JsResult<Option<Value>> {
+pub(crate) fn step(ctx: &mut Context, record: &IterRecord) -> JsResult<Option<Value>> {
     if !ctx.is_callable(&record.next) {
         return ctx.throw_type("the iterator has no 'next' method");
     }
@@ -278,8 +278,8 @@ fn step(ctx: &mut Context, record: &IterRecord) -> JsResult<Option<Value>> {
 
 /// `IteratorClose`: give the iterator a chance to clean up.
 ///
-/// A `return` that is absent or yields a non-object is ignored; one that throws
-/// is reported unless an earlier failure is already on its way out.
+/// A pending throw takes precedence over errors from the return method.
+/// On normal completion only a missing method or an object result is valid.
 pub(crate) fn close(ctx: &mut Context, iterator: &Value, had_error: bool) -> JsResult<()> {
     let key = PropKey::Str(ctx.names.r#return.clone());
     let f = match ctx.get_property(iterator, &key) {

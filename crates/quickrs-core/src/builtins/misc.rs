@@ -346,14 +346,13 @@ fn weak_ref_constructor(ctx: &mut Context, _t: &Value, args: &[Value], _m: i32) 
     let Some(Value::Object(target)) = args.first() else {
         return ctx.throw_type("a WeakRef target must be an object");
     };
-    let proto = ctx.intrinsics.object_prototype.clone();
-    let _ = proto;
     let p = ctx
         .global_prototype_of("WeakRef")
         .or_else(|| ctx.intrinsics.object_prototype.clone());
+    let proto = ctx.prototype_from_new_target(p)?;
     let obj = ctx.alloc_object(JsObject::with_data(
         ClassId::WeakRef,
-        p,
+        proto,
         ObjectData::WeakRef(WeakRefData {
             target: target.downgrade(),
         }),

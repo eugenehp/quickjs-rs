@@ -187,7 +187,9 @@ impl Context {
             Step::Request => match kind {
                 RequestKind::Next => frame.push_value(sent),
                 RequestKind::Return => match self.unwind_for_return(&mut frame, sent.clone())? {
-                    true => frame.push_value(Value::Undefined),
+                    // A suspended return goes straight to finally. There is
+                    // no normal yield result above the saved handler stack.
+                    true => {}
                     false => {
                         let r = self.iter_result(sent, true)?;
                         self.settle_promise(&promise, r, false);

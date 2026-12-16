@@ -71,7 +71,12 @@ pub(crate) fn species_constructor(
     Ok(s)
 }
 
-fn species_self(_ctx: &mut Context, this: &Value, _a: &[Value], _m: i32) -> JsResult<Value> {
+pub(crate) fn species_self(
+    _ctx: &mut Context,
+    this: &Value,
+    _a: &[Value],
+    _m: i32,
+) -> JsResult<Value> {
     Ok(this.clone())
 }
 
